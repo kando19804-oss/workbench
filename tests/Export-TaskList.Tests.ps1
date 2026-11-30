@@ -453,7 +453,7 @@ try {
         Assert-Equal 'tasks.csv の見出し' (Get-FirstLine $run.Dir 'tasks.csv') $taskHead
         Assert-Equal 'skipped.csv の見出し' (Get-FirstLine $run.Dir 'skipped.csv') '"理由","パス","詳細"'
         Assert-Equal 'skipped.csv は見出しだけ' $x.Skipped.Count 0
-        Assert-Equal 'summary の 1 行目' (Get-Line $x.Lines 0) 'タスクスケジューラ出力 (Export-TaskList 1.0.1)'
+        Assert-Equal 'summary の 1 行目' (Get-Line $x.Lines 0) 'タスクスケジューラ出力 (Export-TaskList 1.0.2)'
         $adminText = if ($isAdmin) { 'はい' } else { 'いいえ' }
         Assert-Equal 'summary の対象の行' ([regex]::IsMatch((Get-Line $x.Lines 1), ('^対象: {0}（管理者: {1}）   \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}$' -f [regex]::Escape($env:COMPUTERNAME), $adminText))) 'True'
         Assert-Equal 'summary の範囲の行' (Get-Line $x.Lines 2) "範囲: $testDir の下"
@@ -617,6 +617,13 @@ try {
         Assert-Equal '-All: 範囲の行' $run.Log.Contains('範囲: \ の下（Windows 標準のタスクを含む）') 'True'
         Assert-Equal '-All: テスト用のタスクも含む' @(Get-TaskRow $x.Tasks 'daily').Count 1
         Assert-Equal '-All: 件数の行は tasks.csv と合う' (Get-CountText $run.Log) (Get-ExpectedCount $x.Tasks)
+        # Windows 標準のタスクにある WnfStateChangeTrigger（種類 12）を、「種類 12 のトリガー」と書いていた（1.0.2 で「カスタム トリガー」にした）
+        $triggerText = (@($x.Tasks) | ForEach-Object { $_.'トリガー' }) -join "`n"
+        if ($triggerText.Contains('カスタム トリガー') -or $triggerText.Contains('種類 12 のトリガー')) {
+            Assert-Equal '-All: 種類 12 のトリガーを「カスタム トリガー」と書く' ('{0}/{1}' -f $triggerText.Contains('カスタム トリガー'), $triggerText.Contains('種類 12 のトリガー')) 'True/False'
+        } else {
+            Write-Skip '-All: 種類 12 のトリガー' 'この PC には種類 12 のトリガーを持つタスクがないため'
+        }
         # -All のときは 200 件を超えることが多い。保存したときは、画面は 200 件まで。summary.txt と -NoSave はすべて
         if ($allCount -gt 200) {
             $lastPath = Get-RowPath $x.Tasks[-1]

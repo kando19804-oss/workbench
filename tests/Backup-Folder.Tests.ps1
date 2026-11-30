@@ -306,11 +306,34 @@ try {
     Assert-Equal '最終更新日時の列' (@($x.Files | Where-Object { $_.'ファイル' -eq "$src\a.txt" }) | ForEach-Object { $_.'最終更新日時' }) '2025/01/02 03:04:05'
     Assert-Equal 'skipped.csv は見出しだけ' ('{0}/{1}' -f (Get-FirstLine $run.Dir 'skipped.csv'), (Get-LineCount $run.Dir 'skipped.csv')) '"理由","パス","詳細"/1'
     $sumLines = @($x.Summary -split '\r?\n')
-    Assert-Equal 'summary の 1 行目' $sumLines[0] 'フォルダのバックアップ (Backup-Folder 1.0.1)'
+    Assert-Equal 'summary の 1 行目' $sumLines[0] 'フォルダのバックアップ (Backup-Folder 1.0.2)'
     Assert-Equal 'summary のコピー元' $sumLines[1] "コピー元: $src"
     Assert-Equal 'summary のコピー先（形式と空き）' ("$($sumLines[2])" -match ('^' + [regex]::Escape("コピー先: $dst（") + '\w+・空き [\d.]+ [KMGTP]?B）$')) 'True'
     Assert-Equal 'summary の日時と管理者' ("$($sumLines[3])" -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}   \S+（管理者: (はい|いいえ)）$') 'True'
     Assert-Equal 'robocopy.log は調べたときの記録' (Get-FileText $run.Dir 'robocopy.log').Contains("$src\a.txt") 'True'
+
+    Write-Section '1.0.2: 保存先（260 文字を超える）・\\?\Volume{…} のコピー先・7.7 の警告'
+    # 5.1 は 260 文字を超える保存先を作れず、「保存先に書き込めない」の警告で保存しなかった
+    $longOut = "$workRoot\" + ('O' * 120) + '\' + ('P' * 120)
+    $run = Invoke-Raw @('-Source', $src, '-Destination', $dst, '-ListOnly', '-OutputFolder', $longOut)
+    $longRuns = @(); try { $longRuns = @([IO.Directory]::GetDirectories('\\?\' + $longOut)) } catch { }
+    $longFiles = if ($longRuns.Count -eq 1) { Join-Sorted ([IO.Directory]::GetFiles($longRuns[0]) | ForEach-Object { [IO.Path]::GetFileName($_) }) } else { '(なし)' }
+    Assert-Equal '-OutputFolder が 260 文字を超えても保存する' ('{0}/{1}/{2}' -f $run.Code, $longFiles, $run.Log.Contains('書き込めない')) '0/files.csv,robocopy.log,skipped.csv,summary.txt/False'
+    Assert-Equal '長い保存先の表示に \\?\ を付けない' $run.Log.Contains("保存先: $longOut\Backup_") 'True'
+    # 7.7 は -NoTypeInformation に「廃止された」と英語の警告を出し、CSV を保存するたびに表示していた
+    Assert-Equal 'CSV を保存しても警告を出さない（7.7 の -NoTypeInformation）' ($run.Log -match 'NoTypeInformation|廃止|obsolete') 'False'
+    # \\?\Volume{…}\ から \\?\ を外して相対パスにし、コピー先が現在のフォルダの下になっていた（-ListOnly で確かめる）
+    $volume = ''
+    try { $volume = ((& mountvol.exe $workRoot.Substring(0, 3) /L) | Out-String).Trim() } catch { }
+    if ($volume -match '^\\\\\?\\Volume\{[0-9A-Fa-f-]+\}\\$') {
+        $volCwd = Join-Path $workRoot 'vol_cwd'
+        [void][IO.Directory]::CreateDirectory($volCwd)
+        $volDst = $volume + $dst.Substring(3)
+        $run = Invoke-From $volCwd @('-Source', $src, '-Destination', $volDst, '-ListOnly', '-OutputFolder', (Join-Path $workRoot 'out\vol'))
+        Assert-Equal '\\?\Volume{…} の -Destination' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains("コピー先: $volDst"), @(Get-ChildItem -LiteralPath $volCwd -Force).Count) '0/True/0'
+    } else {
+        Write-Skip '\\?\Volume{…} の -Destination' ('ボリュームの名前を取れないため: {0}' -f $volume)
+    }
 
     Write-Section '確認で N（コピー元とコピー先を位置で指定）'
     $run = Invoke-Tool 'answer-n' @($src, $dst) 'N'
