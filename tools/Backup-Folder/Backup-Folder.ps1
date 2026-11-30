@@ -56,7 +56,7 @@
     ダブルクリック用の起動ファイルと、設定ファイルのひな形を作ります。
 
 .NOTES
-    Backup-Folder 1.0.1
+    Backup-Folder 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -91,7 +91,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.0.2'
 $Invariant     = [Globalization.CultureInfo]::InvariantCulture
 $Utf8Bom       = New-Object Text.UTF8Encoding $true
 $RobocopyExe   = Join-Path ([Environment]::SystemDirectory) 'Robocopy.exe'
@@ -159,11 +159,16 @@ function Get-ErrorText([Exception]$Exception) {
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
+# 5.1 は -NoTypeInformation を付けないと、CSV の先頭に型の情報（#TYPE）を書く。7 は既定で書かず、
+# 7.7 からは付けると「廃止された」と英語の警告を出すため、5.1 のときだけ付ける
+$CsvOptions = @{}
+if ($PSVersionTable.PSVersion.Major -lt 6) { $CsvOptions['NoTypeInformation'] = $true }
+
 # 5.1 と 7 のどちらでも BOM 付き UTF-8 で保存する（Export-Csv の -Encoding UTF8 は 7 だと BOM なしになる）。
 # 行が 0 件のときは見出しだけを書く
 function Save-Csv($Rows, [string[]]$Columns, [string]$FilePath) {
     if ($null -eq $Rows) { $Rows = @() }
-    $lines = @($Rows | ConvertTo-Csv -NoTypeInformation)
+    $lines = @($Rows | ConvertTo-Csv @CsvOptions)
     if ($lines.Count -eq 0) { $lines = @(($Columns | ForEach-Object { '"' + $_ + '"' }) -join ',') }
     [IO.File]::WriteAllLines($FilePath, [string[]]$lines, $Utf8Bom)
 }
@@ -761,10 +766,14 @@ try {
     try {
         $runName = Format-Invariant 'Backup_{0}_{1:yyyyMMdd_HHmmss}' $env:COMPUTERNAME $startTime
         $runDir  = Join-Path $baseDir $runName
-        # 中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする
+        # 中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする。
+        # 5.1 は 260 文字を超える保存先を通常の書き方では作れないため、\\?\ を付けて確かめ、作る
         $suffix = 1
-        while (Test-Path -LiteralPath $runDir) { $suffix++; $runDir = Join-Path $baseDir ('{0}_{1}' -f $runName, $suffix) }
-        [void][IO.Directory]::CreateDirectory($runDir)
+        while ([IO.Directory]::Exists((ConvertTo-LongPath $runDir)) -or [IO.File]::Exists((ConvertTo-LongPath $runDir))) {
+            $suffix++
+            $runDir = Join-Path $baseDir ('{0}_{1}' -f $runName, $suffix)
+        }
+        [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $runDir))
     } catch {
         $saveWarning = ('保存先に書き込めないため、結果は保存しません: {0}（{1}）' -f $baseDir, (Get-ErrorText (Get-InnerException $_.Exception))) + (Get-ConfigNote 'OutputFolder')
         $runDir = $null
@@ -845,24 +854,24 @@ try {
 
     if ($runDir) {
         try {
-            [IO.File]::WriteAllLines((Join-Path $runDir 'summary.txt'), [string[]]$lines, $Utf8Bom)
+            [IO.File]::WriteAllLines((ConvertTo-LongPath (Join-Path $runDir 'summary.txt')), [string[]]$lines, $Utf8Bom)
             $rows = @(
                 foreach ($item in $plan) {
                     $timeText = if ($item.TimeUtc) { $item.TimeUtc.ToLocalTime().ToString('yyyy/MM/dd HH:mm:ss', $Invariant) } else { '' }
                     [pscustomobject]@{ '種類' = $item.Kind; '結果' = $item.Result; 'ファイル' = $item.Path; 'サイズ(MB)' = ($item.Size / 1MB).ToString('N2', $Invariant); 'サイズ(バイト)' = $item.Size.ToString('N0', $Invariant); '最終更新日時' = $timeText }
                 }
             )
-            Save-Csv $rows @('種類', '結果', 'ファイル', 'サイズ(MB)', 'サイズ(バイト)', '最終更新日時') (Join-Path $runDir 'files.csv')
-            Save-Csv $skipped @('理由', 'パス', '詳細') (Join-Path $runDir 'skipped.csv')
+            Save-Csv $rows @('種類', '結果', 'ファイル', 'サイズ(MB)', 'サイズ(バイト)', '最終更新日時') (ConvertTo-LongPath (Join-Path $runDir 'files.csv'))
+            Save-Csv $skipped @('理由', 'パス', '詳細') (ConvertTo-LongPath (Join-Path $runDir 'skipped.csv'))
             # robocopy の記録は UTF-16 なので、ほかの出力とそろえて BOM 付き UTF-8 にする
             if (Test-Path -LiteralPath $resultLog) {
-                [IO.File]::WriteAllText((Join-Path $runDir 'robocopy.log'), (Read-UnicodeText $resultLog), $Utf8Bom)
+                [IO.File]::WriteAllText((ConvertTo-LongPath (Join-Path $runDir 'robocopy.log')), (Read-UnicodeText $resultLog), $Utf8Bom)
             }
             Write-Host ''
             Write-Host ('保存先: {0}' -f $runDir)
         } catch {
             Write-Warning ('結果を保存できませんでした: {0}' -f (Get-ErrorText (Get-InnerException $_.Exception)))
-            try { [IO.Directory]::Delete($runDir, $true) } catch { }
+            try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { }
         }
     } elseif ($saveWarning) {
         Write-Host ''
@@ -879,7 +888,7 @@ try {
     }
     if ($copyStarted -and -not $completed) {
         # 中断したときは、結果を残さない（このツールが作った保存先のフォルダだけを消す）
-        if ($runDir) { try { [IO.Directory]::Delete($runDir, $true) } catch { } }
+        if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
         Write-Host '中断しました。コピーし終わったファイルは、コピー先に残っています。もう一度実行すると、残りのファイルだけをコピーします。' -ForegroundColor Yellow
     }
 }
