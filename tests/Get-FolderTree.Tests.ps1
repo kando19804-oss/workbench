@@ -422,26 +422,27 @@ try {
 
     # 7. 空のフォルダで止まっていた（上の「空のフォルダを起点にする」と -Detail の empty で確かめている）
 
-    Write-Section '1.0.2: 擬似コンソール（Windows ターミナルなど）の画面の罫線'
-    # 本物の画面の判定は、テストでは出力を受け取る（リダイレクトする）ため働かない。判定を「擬似コンソール」に書き換えたコピーで確かめる
+    Write-Section '1.0.2: 罫線を半角の幅で描く画面（Windows ターミナルなど）'
+    # 本物の画面の判定は、テストでは出力を受け取る（リダイレクトする）ため働かない。判定を「半角の幅で描く画面」に書き換えたコピーで確かめる
+    # （開発中はウィンドウの種類で判定していたが、Windows 11 の新しいビルドの conhost も罫線を半角の幅で描いた。画面に書いて測る形にした）
     $pseudoTool = Join-Path $workRoot 'pseudo\Get-FolderTree.ps1'
     [void][IO.Directory]::CreateDirectory((Split-Path $pseudoTool))
     $source  = [IO.File]::ReadAllText($repoTool, [Text.Encoding]::UTF8)
-    $patched = $source.Replace('function Test-PseudoConsole {', "function Test-PseudoConsole {`r`n    return `$true")
-    Assert-Equal '擬似コンソールのコピーを作る' ($patched -ne $source) 'True'
+    $patched = $source.Replace('function Test-NarrowBoxDrawing {', "function Test-NarrowBoxDrawing {`r`n    return `$true")
+    Assert-Equal '半角の幅で描く画面のコピーを作る' ($patched -ne $source) 'True'
     [IO.File]::WriteAllText($pseudoTool, $patched, (New-Object Text.UTF8Encoding $true))
     $pseudoOut = Join-Path $workRoot 'out\pseudo'
     $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $pseudoTool -Path $gold -OutputFolder $pseudoOut 2>&1) | ForEach-Object { "$_" }) -join "`n")
     $x = Read-Result (Get-RunDir $pseudoOut)
-    Assert-Equal '擬似コンソール: 画面は半角の幅でそろう形' $log.Contains("$gold├── a│   └── sub│       └── deep├── b├── File1├── file2└── file10") 'True'
-    Assert-Equal '擬似コンソール: tree.txt は今までの形' $x.Tree.TrimEnd("`n") (Join-Tree $gold @('├─a', '│  └─sub', '│      └─deep', '├─b', '├─File1', '├─file2', '└─file10'))
-    Assert-Equal '擬似コンソール: summary.txt も今までの形' ('{0}/{1}' -f $x.Summary.Contains('│      └─deep'), $x.Summary.Contains('── ')) 'True/False'
+    Assert-Equal '半角の幅で描く画面: 画面は半角の幅でそろう形' $log.Contains("$gold├── a│   └── sub│       └── deep├── b├── File1├── file2└── file10") 'True'
+    Assert-Equal '半角の幅で描く画面: tree.txt は今までの形' $x.Tree.TrimEnd("`n") (Join-Tree $gold @('├─a', '│  └─sub', '│      └─deep', '├─b', '├─File1', '├─file2', '└─file10'))
+    Assert-Equal '半角の幅で描く画面: summary.txt も今までの形' ('{0}/{1}' -f $x.Summary.Contains('│      └─deep'), $x.Summary.Contains('── ')) 'True/False'
     $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $pseudoTool -Path $gold -Depth 1 -NoSave 2>&1) | ForEach-Object { "$_" }) -join "`n")
-    Assert-Equal '擬似コンソール: 下の階層の印' $log.Contains("$gold├── a│   └── …├── b") 'True'
+    Assert-Equal '半角の幅で描く画面: 下の階層の印' $log.Contains("$gold├── a│   └── …├── b") 'True'
     $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $pseudoTool -Path $gold -Depth 1 -Ascii -NoSave 2>&1) | ForEach-Object { "$_" }) -join "`n")
-    Assert-Equal '擬似コンソール: -Ascii は ASCII のまま' $log.Contains("$gold+-- a|   \-- ...+-- b+-- File1+-- file2\-- file10") 'True'
+    Assert-Equal '半角の幅で描く画面: -Ascii は ASCII のまま' $log.Contains("$gold+-- a|   \-- ...+-- b+-- File1+-- file2\-- file10") 'True'
     $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $pseudoTool -Path $many -OutputFolder (Join-Path $workRoot 'out\pseudo-many') 2>&1) | ForEach-Object { "$_" }) -join "`n")
-    Assert-Equal '擬似コンソール: 500 行を超えるとき' ('{0}/{1}' -f [regex]::Matches($log, '── d\d{4}').Count, $log.Contains('（ほか 101 行は tree.txt を参照してください）')) '499/True'
+    Assert-Equal '半角の幅で描く画面: 500 行を超えるとき' ('{0}/{1}' -f [regex]::Matches($log, '── d\d{4}').Count, $log.Contains('（ほか 101 行は tree.txt を参照してください）')) '499/True'
     # 開発中は環境変数 WT_SESSION で判定していたが、スタート メニューや .cmd のダブルクリックで開いた Windows ターミナルには付かず、
     # conhost のウィンドウに引き継がれることもあった。出力をリダイレクトしたときは、WT_SESSION があっても今までの形にする
     $savedWt = $env:WT_SESSION

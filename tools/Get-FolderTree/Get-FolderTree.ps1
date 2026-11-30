@@ -37,7 +37,7 @@
 
 .PARAMETER Ascii
     罫線（├─ └─ │）の代わりに、ASCII 文字（+-- \-- |）で描きます。
-    指定しなくても、Windows ターミナルや VS Code のターミナルで実行したときは、画面のツリーだけ半角の幅でそろう形（├── │   └──）で描きます。
+    指定しなくても、罫線を半角の幅で描く画面（Windows ターミナルなど）では、画面のツリーだけ半角の幅でそろう形（├── │   └──）で描きます。
 
 .PARAMETER OutputFolder
     結果の保存先。省略すると、スクリプトと同じフォルダに保存します。
@@ -148,31 +148,20 @@ function ConvertTo-DisplayPath([string]$FullPath) {
     return $FullPath
 }
 
-# 画面が擬似コンソール（Windows ターミナルや VS Code のターミナルなど）かどうか。擬似コンソールの画面は、罫線を半角の幅で描く
-# （Windows PowerShell のウィンドウは全角の幅で描く）。環境変数 WT_SESSION は、スタート メニューや .cmd のダブルクリックで
-# 開いた Windows ターミナルには付かないため、コンソールのウィンドウのクラス名で判定する。
-# Windows の関数は、Add-Type（5.1 は C# のコンパイルに 1 秒ほどかかる）ではなく、その場で定義して呼ぶ（0.1 秒ほど）。
-# 出力をリダイレクトしているとき（プロセスの出力をファイルに書くときなど、画面に出さないとき）は調べない
-function Test-PseudoConsole {
+# 画面が罫線を半角の幅で描くかどうか。Windows ターミナルや VS Code のターミナルは半角の幅で描く。Windows PowerShell のウィンドウ
+# （conhost）は、全角の幅で描くもの（以前の Windows）と、半角の幅で描くもの（Windows 11 の新しいビルド。コード ページが 932 でも、
+# ※ や … は全角の幅なのに罫線だけ半角の幅になる）がある。画面の種類やコード ページでは決められないため、行の頭に罫線を 1 文字書いて、
+# カーソルが何文字分進んだかを測る（測ったら空白で消す）。出力をリダイレクトしているとき（ファイルに書くときなど）は、書かずに今までの形にする
+function Test-NarrowBoxDrawing {
     if (-not $OnWindows) { return $false }
     try {
         if ([Console]::IsOutputRedirected) { return $false }
-        $assembly = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly((New-Object Reflection.AssemblyName 'WbFolderTreeConsole'), [Reflection.Emit.AssemblyBuilderAccess]::Run)
-        $builder  = $assembly.DefineDynamicModule('WbFolderTreeConsole').DefineType('WbFolderTreeConsole', [Reflection.TypeAttributes]'Public, Abstract, Sealed, Class')
-        $static   = [Reflection.MethodAttributes]'Public, Static, PinvokeImpl, HideBySig'
-        $winApi   = [Runtime.InteropServices.CallingConvention]::Winapi
-        $unicode  = [Runtime.InteropServices.CharSet]::Unicode
-        $methods  = @(
-            $builder.DefinePInvokeMethod('GetConsoleWindow', 'kernel32.dll', $static, [Reflection.CallingConventions]::Standard, [IntPtr], [Type[]]@(), $winApi, $unicode)
-            $builder.DefinePInvokeMethod('GetClassNameW', 'user32.dll', $static, [Reflection.CallingConventions]::Standard, [int], [Type[]]@([IntPtr], [Text.StringBuilder], [int]), $winApi, $unicode)
-        )
-        foreach ($method in $methods) { $method.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig) }
-        $native = $builder.CreateType()
-        $hWnd = $native::GetConsoleWindow()
-        if ($hWnd -eq [IntPtr]::Zero) { return $false }
-        $className = New-Object Text.StringBuilder 256
-        if ($native::GetClassNameW($hWnd, $className, $className.Capacity) -le 0) { return $false }
-        return $className.ToString() -eq 'PseudoConsoleWindow'
+        [Console]::Write("`r")
+        $start = [Console]::CursorLeft
+        [Console]::Write([string][char]0x251C)   # ├
+        $width = [Console]::CursorLeft - $start
+        [Console]::Write("`r  `r")
+        return $width -eq 1
     } catch {
         return $false
     }
@@ -775,10 +764,10 @@ try {
     } else {
         $glyph = @{ Tee = '├─'; Last = '└─'; Pipe = '│  '; Blank = '    '; More = '…' }
     }
-    # Windows ターミナル（Windows 11 の既定の画面）などの擬似コンソールは罫線を半角の幅で描くため、全角幅で組んだ罫線では縦の線がずれる。
-    # 画面にだけ、半角の幅でそろう並べ方（-Ascii と同じ形）で組んだ行を出す。保存するファイルは Word や Excel に貼るため、上の並べ方のまま
+    # Windows ターミナル（Windows 11 の既定の画面）などは罫線を半角の幅で描くため、全角幅で組んだ罫線では縦の線がずれる。
+    # そういう画面にだけ、半角の幅でそろう並べ方（-Ascii と同じ形）で組んだ行を出す。保存するファイルは Word や Excel に貼るため、上の並べ方のまま
     $screenGlyph = $null
-    if (-not $Ascii -and (Test-PseudoConsole)) {
+    if (-not $Ascii -and (Test-NarrowBoxDrawing)) {
         $screenGlyph = @{ Tee = '├── '; Last = '└── '; Pipe = '│   '; Blank = '    '; More = '…' }
     }
 
