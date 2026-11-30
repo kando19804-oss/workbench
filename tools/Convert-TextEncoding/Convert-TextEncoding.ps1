@@ -58,7 +58,7 @@
     UTF-8（BOM あり）・改行 CRLF にそろえます（確認してから変換します）。
 
 .NOTES
-    Convert-TextEncoding 1.0.1
+    Convert-TextEncoding 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -96,7 +96,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.0.2'
 $ScreenRows    = 200      # 画面に表示するファイルの件数（保存するときだけ。超えた分はファイルを見てもらう）
 $LargeBytes    = 100MB    # これを超えるファイルは、先頭だけで判定して変換しない
 $SniffBytes    = 1MB      # 大きなファイルの判定に読む長さ
@@ -714,6 +714,7 @@ function Save-Result {
 
 $sortedFiles = @()
 $answeredNo  = $false
+$asking      = $false   # 確認の入力を待っている間（Ctrl+C で止まったときに、確認の行の後ろで改行するため）
 $currentFile = $null
 $nextProgress = 0L
 try {
@@ -952,12 +953,14 @@ try {
                 Stop-IfCtrlC
                 Disable-CtrlCInput
                 $answer = ''
+                $asking = $true
                 while ($answer -notmatch '^[YyNnＹｙＮｎ]') {
                     # -NonInteractive で起動されていると、Read-Host は英語のエラーで止まる
                     try { $answer = Read-Host '変換しますか？ [Y] はい  [N] いいえ' } catch { Stop-WithError $cannotAsk }
                     if ($null -eq $answer) { Stop-WithError $cannotAsk }   # 入力が終わっている（リダイレクトされた入力の終わり）
                     $answer = $answer.Trim()
                 }
+                $asking = $false
             }
             if ($answer -match '^[NnＮｎ]') {
                 $answeredNo = $true
@@ -1106,6 +1109,8 @@ try {
             Write-Host ('{0}。それまでに変換したファイルと、控えたファイルは残っています: {1}' -f $stopText, $runDir) -ForegroundColor Yellow
         } else {
             if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
+            # 5.1 と 7 は、確認の入力を Ctrl+C でやめたときに改行しない。確認の行（「…[N] いいえ:」）に続けて表示しないようにする
+            if ($asking) { Write-Host '' }
             if ($unexpected) { Write-Host 'エラーで止まりました。結果は保存していません。' -ForegroundColor Yellow }
             else { Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow }
         }
