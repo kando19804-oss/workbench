@@ -60,7 +60,7 @@
     ほかのサーバーから集めた .evtx ファイルを読みます。
 
 .NOTES
-    Get-LogonHistory 1.0.2
+    Get-LogonHistory 1.0.3
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -99,11 +99,11 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion    = '1.0.2'
+$ScriptVersion    = '1.0.3'
 $ToolName         = 'Get-LogonHistory'
 $ToolTitle        = 'ログオンの履歴'
 $ScreenRows       = 20       # 画面に表示する各表の行数（保存するときだけ）
-$NameWidth        = 20       # 画面の表のユーザーの幅（半角の文字数）。超える分は … にする
+$NameWidth        = 20       # 画面の表のユーザーの幅（半角の文字数）。超える分は ... にする
 $SourceWidth      = 15       # 画面の表の接続元の幅。IPv4 アドレスと NetBIOS の名前はすべて入る。ログオンの表が 120 桁に収まるように、ユーザーより狭くする
 $ShortSeconds     = 5        # これより短く終わった対話・リモートデスクトップのログオンは、ロック解除や再接続のときの確かめとみなす
 $UnlockGapSeconds = 2        # 1 回のロック解除で記録される、ロック解除のログオンの間隔
@@ -362,15 +362,16 @@ function Get-DisplayWidth([string]$Text) {
     return $width
 }
 
-# 画面の表の値を、半角 $Width 文字分までにする（超える分は … にする）
+# 画面の表の値を、半角 $Width 文字分までにする（超える分は ... にする）。
+# … は、Windows PowerShell のウィンドウでは 2 文字分、Windows ターミナルでは 1 文字分で描かれ、後ろの列がずれるため使わない
 function Limit-Width([string]$Text, [int]$Width) {
     if ((Get-DisplayWidth $Text) -le $Width) { return $Text }
     $result = ''
     foreach ($ch in $Text.ToCharArray()) {
-        if ((Get-DisplayWidth ($result + $ch)) -gt $Width - 2) { break }
+        if ((Get-DisplayWidth ($result + $ch)) -gt $Width - 3) { break }
         $result += $ch
     }
-    return $result + '…'
+    return $result + '...'
 }
 
 # 見出しと行（文字列の配列）から、列をそろえた表の行を作る。

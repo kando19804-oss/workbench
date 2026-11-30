@@ -49,7 +49,7 @@
     ほかのサーバーから集めた .evtx ファイルを読みます。
 
 .NOTES
-    Get-RebootHistory 1.0.0
+    Get-RebootHistory 1.0.1
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -84,11 +84,11 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion   = '1.0.0'
+$ScriptVersion   = '1.0.1'
 $ToolName        = 'Get-RebootHistory'
 $ToolTitle       = '再起動の履歴'
 $ScreenRows      = 20       # 画面に表示する行数（保存するときだけ）
-$NameWidth       = 20       # 画面の表のユーザーの幅（半角の文字数）。超える分は … にする
+$NameWidth       = 20       # 画面の表のユーザーの幅（半角の文字数）。超える分は ... にする
 $ReasonWidth     = 35       # 画面の表のきっかけ・理由の幅。停止時間が 10 日を超え、ユーザーが 20 桁でも、表が 120 桁に収まる
 $BootMergeSeconds = 600     # OS の起動（12）と、この秒数の内のイベントログの起動（6005）・起動の種類（27）は、同じ起動の記録
 $ServiceRestartSeconds = 60 # イベントログのサービスだけの再起動は、6006 からこの秒数の内に 6005 が書かれる
@@ -294,15 +294,16 @@ function Get-DisplayWidth([string]$Text) {
     return $width
 }
 
-# 画面の表の値を、半角 $Width 文字分までにする（超える分は … にする）
+# 画面の表の値を、半角 $Width 文字分までにする（超える分は ... にする）。
+# … は、Windows PowerShell のウィンドウでは 2 文字分、Windows ターミナルでは 1 文字分で描かれ、後ろの列がずれるため使わない
 function Limit-Width([string]$Text, [int]$Width) {
     if ((Get-DisplayWidth $Text) -le $Width) { return $Text }
     $result = ''
     foreach ($ch in $Text.ToCharArray()) {
-        if ((Get-DisplayWidth ($result + $ch)) -gt $Width - 2) { break }
+        if ((Get-DisplayWidth ($result + $ch)) -gt $Width - 3) { break }
         $result += $ch
     }
-    return $result + '…'
+    return $result + '...'
 }
 
 # 見出しと行（文字列の配列）から、列をそろえた表の行を作る
