@@ -132,9 +132,10 @@ function ConvertTo-LongPath([string]$FullPath) {
 }
 
 # 表示・保存用に \\?\ を外す
+# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
 function ConvertTo-DisplayPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
     return $FullPath
 }
 

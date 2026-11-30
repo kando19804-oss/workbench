@@ -122,25 +122,6 @@ $Invariant     = [Globalization.CultureInfo]::InvariantCulture
 $Utf8Bom       = New-Object Text.UTF8Encoding $true
 $OnWindows     = [IO.Path]::DirectorySeparatorChar -eq '\'   # 開発用に Mac の pwsh でも動かせるようにするため
 
-# コンソールのウィンドウのクラス名を調べる（画面が擬似コンソールかどうかの判定に使う）
-$ConsoleSource = @'
-using System;
-using System.Text;
-using System.Runtime.InteropServices;
-public static class WbFolderTreeConsole {
-    [DllImport("kernel32.dll")]
-    static extern IntPtr GetConsoleWindow();
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
-    public static string GetWindowClass() {
-        IntPtr hWnd = GetConsoleWindow();
-        if (hWnd == IntPtr.Zero) { return ""; }
-        StringBuilder name = new StringBuilder(256);
-        return GetClassName(hWnd, name, name.Capacity) > 0 ? name.ToString() : "";
-    }
-}
-'@
-
 #region 補助関数
 
 # コマンドプロンプトから渡された引数に残る引用符を外す
@@ -160,22 +141,38 @@ function ConvertTo-LongPath([string]$FullPath) {
 }
 
 # 表示・保存用に \\?\ を外す
+# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
 function ConvertTo-DisplayPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
     return $FullPath
 }
 
 # 画面が擬似コンソール（Windows ターミナルや VS Code のターミナルなど）かどうか。擬似コンソールの画面は、罫線を半角の幅で描く
 # （Windows PowerShell のウィンドウは全角の幅で描く）。環境変数 WT_SESSION は、スタート メニューや .cmd のダブルクリックで
 # 開いた Windows ターミナルには付かないため、コンソールのウィンドウのクラス名で判定する。
-# 5.1 は C# のコンパイルに 1 秒ほどかかるため、出力をリダイレクトしているとき（画面に出さないとき）は調べない
+# Windows の関数は、Add-Type（5.1 は C# のコンパイルに 1 秒ほどかかる）ではなく、その場で定義して呼ぶ（0.1 秒ほど）。
+# 出力をリダイレクトしているとき（プロセスの出力をファイルに書くときなど、画面に出さないとき）は調べない
 function Test-PseudoConsole {
     if (-not $OnWindows) { return $false }
     try {
         if ([Console]::IsOutputRedirected) { return $false }
-        if (-not ('WbFolderTreeConsole' -as [type])) { Add-Type -TypeDefinition $ConsoleSource -IgnoreWarnings -WarningAction SilentlyContinue -ErrorAction Stop }
-        return [WbFolderTreeConsole]::GetWindowClass() -eq 'PseudoConsoleWindow'
+        $assembly = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly((New-Object Reflection.AssemblyName 'WbFolderTreeConsole'), [Reflection.Emit.AssemblyBuilderAccess]::Run)
+        $builder  = $assembly.DefineDynamicModule('WbFolderTreeConsole').DefineType('WbFolderTreeConsole', [Reflection.TypeAttributes]'Public, Abstract, Sealed, Class')
+        $static   = [Reflection.MethodAttributes]'Public, Static, PinvokeImpl, HideBySig'
+        $winApi   = [Runtime.InteropServices.CallingConvention]::Winapi
+        $unicode  = [Runtime.InteropServices.CharSet]::Unicode
+        $methods  = @(
+            $builder.DefinePInvokeMethod('GetConsoleWindow', 'kernel32.dll', $static, [Reflection.CallingConventions]::Standard, [IntPtr], [Type[]]@(), $winApi, $unicode)
+            $builder.DefinePInvokeMethod('GetClassNameW', 'user32.dll', $static, [Reflection.CallingConventions]::Standard, [int], [Type[]]@([IntPtr], [Text.StringBuilder], [int]), $winApi, $unicode)
+        )
+        foreach ($method in $methods) { $method.SetImplementationFlags([Reflection.MethodImplAttributes]::PreserveSig) }
+        $native = $builder.CreateType()
+        $hWnd = $native::GetConsoleWindow()
+        if ($hWnd -eq [IntPtr]::Zero) { return $false }
+        $className = New-Object Text.StringBuilder 256
+        if ($native::GetClassNameW($hWnd, $className, $className.Capacity) -le 0) { return $false }
+        return $className.ToString() -eq 'PseudoConsoleWindow'
     } catch {
         return $false
     }
