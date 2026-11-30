@@ -37,7 +37,7 @@
 
 .PARAMETER Ascii
     罫線（├─ └─ │）の代わりに、ASCII 文字（+-- \-- |）で描きます。
-    指定しなくても、Windows ターミナルの中で実行したときは、画面のツリーだけ半角の幅でそろう形（├── │   └──）で描きます。
+    指定しなくても、Windows ターミナルや VS Code のターミナルで実行したときは、画面のツリーだけ半角の幅でそろう形（├── │   └──）で描きます。
 
 .PARAMETER OutputFolder
     結果の保存先。省略すると、スクリプトと同じフォルダに保存します。
@@ -122,6 +122,25 @@ $Invariant     = [Globalization.CultureInfo]::InvariantCulture
 $Utf8Bom       = New-Object Text.UTF8Encoding $true
 $OnWindows     = [IO.Path]::DirectorySeparatorChar -eq '\'   # 開発用に Mac の pwsh でも動かせるようにするため
 
+# コンソールのウィンドウのクラス名を調べる（画面が擬似コンソールかどうかの判定に使う）
+$ConsoleSource = @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class WbFolderTreeConsole {
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassName(IntPtr hWnd, StringBuilder name, int max);
+    public static string GetWindowClass() {
+        IntPtr hWnd = GetConsoleWindow();
+        if (hWnd == IntPtr.Zero) { return ""; }
+        StringBuilder name = new StringBuilder(256);
+        return GetClassName(hWnd, name, name.Capacity) > 0 ? name.ToString() : "";
+    }
+}
+'@
+
 #region 補助関数
 
 # コマンドプロンプトから渡された引数に残る引用符を外す
@@ -145,6 +164,21 @@ function ConvertTo-DisplayPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
     if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
     return $FullPath
+}
+
+# 画面が擬似コンソール（Windows ターミナルや VS Code のターミナルなど）かどうか。擬似コンソールの画面は、罫線を半角の幅で描く
+# （Windows PowerShell のウィンドウは全角の幅で描く）。環境変数 WT_SESSION は、スタート メニューや .cmd のダブルクリックで
+# 開いた Windows ターミナルには付かないため、コンソールのウィンドウのクラス名で判定する。
+# 5.1 は C# のコンパイルに 1 秒ほどかかるため、出力をリダイレクトしているとき（画面に出さないとき）は調べない
+function Test-PseudoConsole {
+    if (-not $OnWindows) { return $false }
+    try {
+        if ([Console]::IsOutputRedirected) { return $false }
+        if (-not ('WbFolderTreeConsole' -as [type])) { Add-Type -TypeDefinition $ConsoleSource -IgnoreWarnings -WarningAction SilentlyContinue -ErrorAction Stop }
+        return [WbFolderTreeConsole]::GetWindowClass() -eq 'PseudoConsoleWindow'
+    } catch {
+        return $false
+    }
 }
 
 function Format-Size([long]$Bytes) {
@@ -539,8 +573,9 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outputText) { $outputText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
-        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
-        # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）
+        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((ConvertTo-DisplayPath $baseDir))
+        # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（1 つの名前が長すぎるときなど、例外になるときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant 'FolderTree_{0}_{1:yyyyMMdd_HHmmss}' $env:COMPUTERNAME $startTime
         $runDir  = Join-Path $baseDir $runName
@@ -743,10 +778,10 @@ try {
     } else {
         $glyph = @{ Tee = '├─'; Last = '└─'; Pipe = '│  '; Blank = '    '; More = '…' }
     }
-    # Windows ターミナル（Windows 11 の既定の画面）は罫線を半角の幅で描くため、全角幅で組んだ罫線では縦の線がずれる。
+    # Windows ターミナル（Windows 11 の既定の画面）などの擬似コンソールは罫線を半角の幅で描くため、全角幅で組んだ罫線では縦の線がずれる。
     # 画面にだけ、半角の幅でそろう並べ方（-Ascii と同じ形）で組んだ行を出す。保存するファイルは Word や Excel に貼るため、上の並べ方のまま
     $screenGlyph = $null
-    if (-not $Ascii -and $env:WT_SESSION) {
+    if (-not $Ascii -and (Test-PseudoConsole)) {
         $screenGlyph = @{ Tee = '├── '; Last = '└── '; Pipe = '│   '; Blank = '    '; More = '…' }
     }
 
