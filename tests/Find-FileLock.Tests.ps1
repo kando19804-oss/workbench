@@ -125,18 +125,20 @@ function Invoke-Plain([string[]]$ToolArgs, [string]$ToolPath) {
 }
 
 # 偽の型や関数を読み込んだラッパーから動かす。Mode は偽の Query の動き、Smb は Get-SmbOpenFile が返す値
-function Invoke-Fake([string]$Target, [string]$Mode, [string]$SmbJson, [switch]$NoSave, [string]$ToolPath) {
+function Invoke-Fake([string]$Target, [string]$Mode, [string]$SmbJson, [switch]$NoSave, [string]$ToolPath, [string]$Threads) {
     if (-not $ToolPath) { $ToolPath = $tool }
     $script:runNumber++
     $out = Join-Path $workRoot ('out_{0}' -f $script:runNumber)
-    $env:FAKE_QUERY  = $Mode
-    $env:FAKE_SMB    = $SmbJson
-    $env:FAKE_NOSAVE = $(if ($NoSave) { '1' } else { $null })
+    $env:FAKE_QUERY   = $Mode
+    $env:FAKE_SMB     = $SmbJson
+    $env:FAKE_NOSAVE  = $(if ($NoSave) { '1' } else { $null })
+    $env:FAKE_THREADS = $(if ($Threads) { $Threads } else { $null })
     $log  = & $Exe -NoProfile -ExecutionPolicy Bypass -File $wrapper -Tool $ToolPath -Target $Target -Out $out 2>&1 | Out-String
     $code = $LASTEXITCODE
-    $env:FAKE_QUERY  = $null
-    $env:FAKE_SMB    = $null
-    $env:FAKE_NOSAVE = $null
+    $env:FAKE_QUERY   = $null
+    $env:FAKE_SMB     = $null
+    $env:FAKE_NOSAVE  = $null
+    $env:FAKE_THREADS = $null
     Read-Run $out $log $code
 }
 
@@ -199,29 +201,59 @@ try {
     [void][IO.Directory]::CreateDirectory((Split-Path $tool))
     Copy-Item -LiteralPath $repoTool -Destination $tool
 
-    $wrapperCode = @'
-param([string]$Tool, [string]$Target, [string]$Out)
-Add-Type -TypeDefinition @"
-namespace Workbench.FindFileLock { public static class Native {
-    public static int Query(string path, bool openLink, out int[] ids) {
-        ids = new int[0];
-        string mode = System.Environment.GetEnvironmentVariable("FAKE_QUERY");
-        if (mode == "empty") { return 0; }
-        if (mode == "denied") { return 5; }
-        if (mode == "gone") { return 2; }
-        if (mode == "sharing") { return 32; }
-        if (mode == "error") { return 87; }
-        if (mode == "many") { ids = new int[300]; for (int i = 0; i < 300; i++) { ids[i] = 100000 + i; } return 0; }
-        if (mode == "link") { ids = new int[] { openLink ? 1 : 4 }; return 0; }
-        return 0;
-    }
-} }
+    # 偽の型を読み込む部分。ラッパーと、途中で止める補助のスクリプトで使う。ラッパーは BOM なしで書くため、ASCII だけで書く
+    # （5.1 は BOM のない .ps1 を Shift_JIS として読み、C# のコメントの日本語が化けて次の行まで飲み込む）。
+    # 1.1.0 から、フォルダの中は QueryBatch で並べて問い合わせる。QueryBatch はツールの中の C# をそのまま使い（ずれないように）、
+    # 問い合わせ（Native.Query）だけを偽物にする。Calls は、問い合わせた回数（途中で止めた後に増えないかを見る）
+    $fakeTypeCode = @'
+$toolText = [IO.File]::ReadAllText($Tool)
+$batchStart = $toolText.IndexOf('    public sealed class QueryBatch {')
+$batchEnd   = $toolText.IndexOf('    public static class Native {')
+if ($batchStart -lt 0 -or $batchEnd -le $batchStart) { throw 'QueryBatch was not found in the tool' }
+$fakeHead = @"
+using System;
+using System.Threading;
+namespace Workbench.FindFileLock11 {
 "@
+$fakeTail = @"
+    public static class Native {
+        public static int Calls;
+        public static int Query(string path, bool openLink, out int[] ids) {
+            Interlocked.Increment(ref Calls);
+            ids = new int[0];
+            string mode = Environment.GetEnvironmentVariable("FAKE_QUERY");
+            if (mode == "empty") { return 0; }
+            if (mode == "denied") { return 5; }
+            if (mode == "gone") { return 2; }
+            if (mode == "sharing") { return 32; }
+            if (mode == "error") { return 87; }
+            if (mode == "many") { ids = new int[300]; for (int i = 0; i < 300; i++) { ids[i] = 100000 + i; } return 0; }
+            if (mode == "link") { ids = new int[] { openLink ? 1 : 4 }; return 0; }
+            if (mode == "byname" || mode == "slow") {
+                if (mode == "slow") { Thread.Sleep(200); }
+                // the result depends on the name (to see that the order of the results does not depend on the threads)
+                string name = System.IO.Path.GetFileName(path);
+                if (name.StartsWith("hit")) { ids = new int[] { 200000 + name.Length, 100000 }; return 0; }
+                if (name.StartsWith("deny")) { return 5; }
+                if (name.StartsWith("err")) { return 87; }
+                if (name.StartsWith("gone")) { return 2; }
+                return 0;
+            }
+            return 0;
+        }
+    }
+}
+"@
+Add-Type -TypeDefinition ($fakeHead + $toolText.Substring($batchStart, $batchEnd - $batchStart) + $fakeTail)
+'@
+    $wrapperCode = 'param([string]$Tool, [string]$Target, [string]$Out)' + "`r`n" + $fakeTypeCode + "`r`n" + @'
 function global:Get-SmbOpenFile {
     if ($env:FAKE_SMB -eq 'throw') { throw (New-Object UnauthorizedAccessException 'denied') }
     if ($env:FAKE_SMB) { @($env:FAKE_SMB | ConvertFrom-Json) | ForEach-Object { $_ } }
 }
-if ($env:FAKE_NOSAVE) { & $Tool -Path $Target -NoSave } else { & $Tool -Path $Target -OutputFolder $Out }
+$extra = @{}
+if ($env:FAKE_THREADS) { $extra['Threads'] = $env:FAKE_THREADS }
+if ($env:FAKE_NOSAVE) { & $Tool -Path $Target -NoSave @extra } else { & $Tool -Path $Target -OutputFolder $Out @extra }
 exit $LASTEXITCODE
 '@
     Write-Text $wrapper $wrapperCode
@@ -688,6 +720,104 @@ exit $LASTEXITCODE
     Assert-Equal 'summary.txt は開けるかの確認もすべて' ([regex]::Matches($manyFiles.Summary, ('可\s+可\s+' + [regex]::Escape("$data\many\f"))).Count) '201'
     Assert-Equal 'locks.csv はすべて（フォルダの行を含む）' $manyFiles.Rows.Count '202'
     Assert-Equal 'フォルダの行は開けるかが空欄' (@($manyFiles.Rows | Where-Object { (Get-Clean $_.'ファイル') -eq "$data\many" } | ForEach-Object { $_.'読み取り' + $_.'書き込み' }) -join ',') ''
+
+    Write-Section '1.1.0: 同時に問い合わせる（-Threads）'
+    # 名前で結果を変える偽の問い合わせで、本数によらず結果が同じになることを確かめる（問い合わせが終わる順は、本数で変わる）。
+    # skipped.csv は 1.0 と同じく、たどった順（自前のスタックでたどるので、あとに見つけたフォルダから中に入る）
+    $par = Join-Path $data 'parallel'
+    foreach ($sub in 'a', 'a\aa', 'b', 'c', 'denydir') {
+        foreach ($i in 1..12) { Write-Text ('{0}\{1}\{2}{3:00}.txt' -f $par, $sub, @('hit', 'deny', 'err', 'gone', 'free', 'free')[$i % 6], $i) 'x' }
+    }
+    $parLink = New-Link '/J' "$par\b\jn" "$par\a"
+    $parRuns = @{}
+    foreach ($t in '1', '4', '64') { $parRuns[$t] = Invoke-Fake $par 'byname' '' -Threads $t }
+    $p1 = $parRuns['1']
+    Assert-Equal '-Threads 1: 終了コード' $p1.Code '2'
+    Assert-Equal '-Threads 1: 版' (($p1.Summary -split "`r?`n")[0]) 'ファイルロック特定 (Find-FileLock 1.1.0)'
+    Assert-Equal '-Threads 1: 調べた数' (Test-Contains $p1.Log '調べた数: ファイル 60 件  フォルダ 6 件   同時に問い合わせた数: 1') 'True'
+    Assert-Equal '-Threads 1: 使っているプロセスの行（10 ファイル × 2）' $p1.Rows.Count '20'
+    Assert-Equal '-Threads 1: スキップの件数' (Test-Contains $p1.Log 'スキップ 21 件（権限なし 11・その他のエラー 10）') 'True'
+    $expectedSkips = New-Object 'System.Collections.Generic.List[string]'
+    $expectedSkips.Add("権限なし:$par\denydir")
+    foreach ($sub in 'denydir', 'c', 'b', 'a', 'a\aa') {
+        foreach ($n in 'deny01', 'deny07') { $expectedSkips.Add("権限なし:$par\$sub\$n.txt") }
+        foreach ($n in 'err02', 'err08') { $expectedSkips.Add("その他のエラー:$par\$sub\$n.txt") }
+        if ($sub -eq 'b' -and $parLink) { $expectedSkips.Add("たどらなかったリンク:$par\b\jn") }
+    }
+    Assert-Equal '-Threads 1: skipped.csv はたどった順（リンクも混ぜて）' (@($p1.Skips | ForEach-Object { '{0}:{1}' -f $_.'理由', (Get-Clean $_.'パス') }) -join '|') ($expectedSkips -join '|')
+    $p1Locks = if ($p1.Dir) { [IO.File]::ReadAllText("$($p1.Dir)\locks.csv") } else { '(なし)' }
+    $p1Skips = if ($p1.Dir) { [IO.File]::ReadAllText("$($p1.Dir)\skipped.csv") } else { '(なし)' }
+    foreach ($t in '4', '64') {
+        $r = $parRuns[$t]
+        $rLocks = if ($r.Dir) { [IO.File]::ReadAllText("$($r.Dir)\locks.csv") } else { '' }
+        $rSkips = if ($r.Dir) { [IO.File]::ReadAllText("$($r.Dir)\skipped.csv") } else { '' }
+        Assert-Equal ('-Threads {0}: locks.csv と skipped.csv は -Threads 1 と同じ' -f $t) ('{0}/{1}' -f ($rLocks -ceq $p1Locks), ($rSkips -ceq $p1Skips)) 'True/True'
+        Assert-Equal ('-Threads {0}: 同時に問い合わせた数' -f $t) (Test-Contains $r.Log ('調べた数: ファイル 60 件  フォルダ 6 件   同時に問い合わせた数: {0}' -f $t)) 'True'
+    }
+    $expectedDefault = [int][math]::Max(1, [math]::Min(8, [math]::Floor([Environment]::ProcessorCount / 2)))
+    $parDefault = Invoke-Fake $par 'byname' '' -NoSave
+    Assert-Equal ('既定の数は、論理プロセッサの数（{0}）の半分で 1～8' -f [Environment]::ProcessorCount) (Test-Contains $parDefault.Log ('同時に問い合わせた数: {0}' -f $expectedDefault)) 'True'
+    # 実際に動かした数を出す（レビューの指摘）
+    Write-Text "$data\two\x1.txt" 'x'
+    Write-Text "$data\two\x2.txt" 'x'
+    [void][IO.Directory]::CreateDirectory("$data\emptydir")
+    $two = Invoke-Plain @('-Path', "$data\two", '-NoSave', '-Threads', '8')
+    Assert-Equal '中が少ないときは、その数' ('{0}/{1}' -f $two.Code, (Test-Contains $two.Log '調べた数: ファイル 2 件  フォルダ 1 件   同時に問い合わせた数: 2')) '0/True'
+    $emptyDir = Invoke-Plain @('-Path', "$data\emptydir", '-NoSave', '-Threads', '8')
+    Assert-Equal '空のフォルダは 1' ('{0}/{1}' -f $emptyDir.Code, (Test-Contains $emptyDir.Log '調べた数: ファイル 0 件  フォルダ 1 件   同時に問い合わせた数: 1')) '0/True'
+
+    # -Threads の誤りは、日本語の案内で止める（レビューの指摘。1.1.0 の開発中は PowerShell の英語のエラーだった）
+    foreach ($bad in '0', '65', 'abc', '1.5') {
+        $r = Invoke-Plain @('-Path', "$data\free.txt", '-NoSave', '-Threads', $bad)
+        Assert-Equal ('-Threads {0}: 日本語の案内で止まる' -f $bad) ('{0}/{1}' -f $r.Code, (Test-Contains $r.Log ('-Threads は 1～64 の数値で指定してください: {0}' -f $bad))) '1/True'
+    }
+    $wide = Invoke-Plain @('-Path', "$data\many", '-NoSave', '-Threads', '４')
+    Assert-Equal '-Threads の全角の数字' ('{0}/{1}' -f $wide.Code, (Test-Contains $wide.Log '同時に問い合わせた数: 4')) '0/True'
+    $threadsCmd = "$workRoot\threads.cmd"
+    Write-Text $threadsCmd ("@echo off`r`nchcp 65001 > nul`r`n{0} -NoProfile -ExecutionPolicy Bypass -File ""{1}"" -Path ""{2}\free.txt"" -NoSave -Threads """"`r`nexit /b %ERRORLEVEL%`r`n" -f $Exe, $tool, $data)
+    $threadsLog = ConvertTo-FlatText (& cmd.exe /c $threadsCmd 2>&1 | Out-String)
+    Assert-Equal '-Threads が空: 日本語の案内で止まる' ('{0}/{1}' -f $LASTEXITCODE, (Test-Contains $threadsLog '-Threads は 1～64 の数値で指定してください: ')) '1/True'
+    Write-Text $threadsCmd ("@echo off`r`nchcp 65001 > nul`r`n{0} -NoProfile -ExecutionPolicy Bypass -File ""{1}"" -Path ""{2}\free.txt"" -Threads ""4\"" -NoSave`r`nexit /b %ERRORLEVEL%`r`n" -f $Exe, $tool, $data)
+    $threadsLog = ConvertTo-FlatText (& cmd.exe /c $threadsCmd 2>&1 | Out-String)
+    Assert-Equal '-Threads の \" で引数を巻き込む: ヒント' ('{0}/{1}' -f $LASTEXITCODE, (Test-Contains $threadsLog '-Threads の値に引用符（"）が残っています')) '1/True'
+
+    # 問い合わせの途中で止める（Ctrl+C の代わりに Stop）。並べている問い合わせも止まり、止めた後に問い合わせが増えないこと。
+    # 偽の問い合わせを 1 件 0.2 秒にして、問い合わせの進み具合が出たところで止める。進み具合の文もここで確かめる
+    $stopHelper = Join-Path $workRoot 'stop-helper.ps1'
+    $stopCode = 'param([string]$Tool, [string]$Target)' + "`r`n" + $fakeTypeCode + "`r`n" + @'
+$env:FAKE_QUERY = 'slow'
+$ps = [powershell]::Create()
+[void]$ps.AddCommand($Tool).AddParameter('Path', $Target).AddParameter('NoSave', $true).AddParameter('Threads', '2')
+$handle = $ps.BeginInvoke()
+$sw = [Diagnostics.Stopwatch]::StartNew()
+while (-not $handle.IsCompleted -and $sw.Elapsed.TotalSeconds -lt 60) {
+    if (@($ps.Streams.Progress | Where-Object { $_.StatusDescription -like '問い合わせています*' }).Count -gt 0) { break }
+    Start-Sleep -Milliseconds 50
+}
+$statuses = @($ps.Streams.Progress | ForEach-Object { $_.StatusDescription } | Where-Object { $_ } | Select-Object -Unique)
+$ps.Stop()
+$calls0 = [Workbench.FindFileLock11.Native]::Calls
+Start-Sleep -Seconds 1
+$calls1 = [Workbench.FindFileLock11.Native]::Calls
+'COMPLETED=' + $handle.IsCompleted
+'CALLS=' + $calls0 + '/' + $calls1
+'COUNTING=' + (@($statuses | Where-Object { $_ -like '数えています: ファイル * 件 / フォルダ * 件' }).Count -gt 0)
+'QUERYING=' + (@($statuses | Where-Object { $_ -like '問い合わせています: * / 65 件（同時に 2 件ずつ）' }).Count -gt 0)
+'MESSAGE=' + ((@($ps.Streams.Information) | ForEach-Object { $_.MessageData.ToString() } | Where-Object { $_ -like '*中断*' }) -join ' / ')
+'@
+    [IO.File]::WriteAllText($stopHelper, $stopCode, $utf8Bom)
+    $stopResult = @{}
+    & $Exe -NoProfile -ExecutionPolicy Bypass -File $stopHelper -Tool $tool -Target $par 2>&1 | ForEach-Object {
+        $line = "$_"
+        $eq = $line.IndexOf('=')
+        if ($eq -gt 0) { $stopResult[$line.Substring(0, $eq)] = $line.Substring($eq + 1) }
+    }
+    $stopCalls = @("$($stopResult['CALLS'])".Split('/'))
+    Assert-Equal '問い合わせの途中で止める: 止まる' $stopResult['COMPLETED'] 'True'
+    Assert-Equal '問い合わせの途中で止める: 止めた後に問い合わせが増えない（途中で止まっている）' ('{0}/{1}' -f ($stopCalls.Count -eq 2 -and $stopCalls[0] -eq $stopCalls[1]), ($stopCalls.Count -eq 2 -and [int]$stopCalls[0] -lt 66)) 'True/True'
+    Assert-Equal '問い合わせの途中で止める: メッセージ' $stopResult['MESSAGE'] '中断しました。結果は保存していません。'
+    Assert-Equal '進み具合: 数えています' $stopResult['COUNTING'] 'True'
+    Assert-Equal '進み具合: 問い合わせています（同時に 2 件ずつ）' $stopResult['QUERYING'] 'True'
 
     Write-Section '共有フォルダの接続'
     $d = $data.Replace('\', '\\')
