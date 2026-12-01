@@ -66,8 +66,7 @@ param(
 
     [switch]$NoSave,
 
-    [ValidateRange(1, 64)]
-    [int]$Threads,
+    [string]$Threads,
 
     # どのパラメーターにも当たらない引数を受け取る（案内を出して止めるため。指定しない）
     [Parameter(ValueFromRemainingArguments = $true, DontShow = $true)]
@@ -249,7 +248,7 @@ function Assert-CommandArgument($Bound, [string[]]$QuoteNames) {
     Stop-WithError (('どのパラメーターにも当たらない引数があります: {0}' -f $shown) + "`r`n" +
         'パラメーターの名前の書き間違いや、空白を含む値の引用符（"）の付け忘れがないかを確かめてください。コマンドプロンプトで値の最後を \" にしたとき（"C:\data\" など）も、後ろの引数がずれてこうなります。')
 }
-Assert-CommandArgument $PSBoundParameters @('Path', 'OutputFolder')
+Assert-CommandArgument $PSBoundParameters @('Path', 'OutputFolder', 'Threads')
 
 # .NET の IsPathRooted は | などの文字で例外を出すため、先頭の形で判定する
 function Test-RootedPath([string]$Text) {
@@ -357,7 +356,18 @@ if ($OutputFolder) {
 # フォルダの中を同時に問い合わせる数。1 つの問い合わせが CPU を 1 個使い切るため、
 # 既定は、サーバーの CPU を半分はほかの仕事（共有フォルダの応答など）に残す数（1～8）にする
 $threadCount = [int][math]::Max(1, [math]::Min(8, [math]::Floor([Environment]::ProcessorCount / 2)))
-if ($PSBoundParameters.ContainsKey('Threads')) { $threadCount = $Threads }
+# -Threads は、範囲外や数値でない値を日本語で案内するため、文字で受け取って確かめる
+if ($PSBoundParameters.ContainsKey('Threads')) {
+    $threadsText = ''
+    if ($null -ne $Threads) { $threadsText = (Remove-Quote $Threads).Trim("'") }
+    $normalizedThreads = $threadsText
+    try { $normalizedThreads = $threadsText.Normalize([Text.NormalizationForm]::FormKC) } catch { }
+    $parsedThreads = 0
+    if ($normalizedThreads -notmatch '^[0-9]{1,3}$' -or -not [int]::TryParse($normalizedThreads, [Globalization.NumberStyles]::None, $Invariant, [ref]$parsedThreads) -or $parsedThreads -lt 1 -or $parsedThreads -gt 64) {
+        Stop-WithError ('-Threads は 1～64 の数値で指定してください: {0}' -f $threadsText)
+    }
+    $threadCount = $parsedThreads
+}
 
 #endregion
 
@@ -402,6 +412,7 @@ namespace Workbench.FindFileLock11 {
         }
 
         public int Count { get { return paths.Length; } }
+        public int ThreadCount { get { return workers.Length; } }   // 実際に動かす数（問い合わせる件数より多くはしない）
         public int Done { get { return Interlocked.CompareExchange(ref done, 0, 0); } }
         public int[] Codes { get { return codes; } }
         public int[][] Ids { get { return ids; } }
@@ -516,6 +527,7 @@ $queryPaths  = New-Object 'System.Collections.Generic.List[string]'   # フォ�
 $queryIsFile = New-Object 'System.Collections.Generic.List[bool]'
 $events      = New-Object 'System.Collections.Generic.List[object]'   # 問い合わせの番号と、たどる間に分かったスキップ（起きた順）
 $queryBatch  = $null
+$usedThreads = 1   # 同時に問い合わせた数（フォルダの中を問い合わせたときに、実際に動かした数にする）
 $dirType    = [IO.DirectoryInfo]
 $rpFlag     = [IO.FileAttributes]::ReparsePoint
 $hsFlag     = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System
@@ -623,6 +635,8 @@ function Search-Folder([string]$RootLong) {
 function Invoke-QueryBatch {
     $script:queryBatch = [Workbench.FindFileLock11.QueryBatch]::new([string[]]$queryPaths.ToArray(), $threadCount)
     $script:queryBatch.Start()
+    # 実際に動かす数（問い合わせる件数が少ないときは、その数まで）
+    $script:usedThreads = $script:queryBatch.ThreadCount
     $total = $script:queryBatch.Count
     $batchWatch = [Diagnostics.Stopwatch]::StartNew()
     while (-not $script:queryBatch.Wait(100)) {
@@ -631,15 +645,25 @@ function Invoke-QueryBatch {
         # 残りの時間は、ここまでの速さから見積もる（はじめの数秒は、ぶれが大きいので出さない）
         $remaining = -1
         if ($doneCount -gt 0 -and $batchWatch.Elapsed.TotalSeconds -ge 3) { $remaining = [int][math]::Ceiling(($total - $doneCount) * $batchWatch.Elapsed.TotalSeconds / $doneCount) }
-        Write-Progress -Activity $ToolTitle -Status (Format-Invariant '問い合わせています: {0:N0} / {1:N0} 件（同時に {2} 件ずつ）' $doneCount $total $threadCount) -PercentComplete ([int][math]::Floor(100.0 * $doneCount / [math]::Max(1, $total))) -SecondsRemaining $remaining
+        Write-Progress -Activity $ToolTitle -Status (Format-Invariant '問い合わせています: {0:N0} / {1:N0} 件（同時に {2} 件ずつ）' $doneCount $total $script:usedThreads) -PercentComplete ([int][math]::Floor(100.0 * $doneCount / [math]::Max(1, $total))) -SecondsRemaining $remaining
         $script:nextShow = $sw.ElapsedMilliseconds + $ProgressMs
     }
     # 起きた順に受け取る（問い合わせの結果と、たどる間に分かったスキップ）
     $codes  = $script:queryBatch.Codes
     $found  = $script:queryBatch.Ids
     $errors = $script:queryBatch.Errors
+    $eventTotal = $events.Count
+    $index = 0
     foreach ($item in $events) {
+        $index++
+        if (($index % 1000) -eq 0 -and $sw.ElapsedMilliseconds -ge $script:nextShow) {
+            Write-Progress -Activity $ToolTitle -Status (Format-Invariant '結果をまとめています: {0:N0} / {1:N0} 件' $index $eventTotal) -PercentComplete ([int][math]::Floor(100.0 * $index / $eventTotal))
+            $script:nextShow = $sw.ElapsedMilliseconds + $ProgressMs
+        }
         if ($item -is [int]) {
+            # 結果のほとんどは「使っているものなし」（問い合わせに使ったハンドルは結果に入らない）。関数を呼ぶと 1 件ごとに手間がかかり、
+            # 29 万件で 30 秒を超えて進み具合が止まって見えるため、先に飛ばす
+            if ($null -eq $errors[$item] -and $codes[$item] -eq 0 -and $found[$item].Length -eq 0) { continue }
             if ($null -ne $errors[$item]) {
                 Add-Skip 'その他のエラー' (ConvertTo-DisplayPath $queryPaths[$item]) (Get-ErrorText (New-Object Exception $errors[$item]))
             } else {
@@ -933,7 +957,7 @@ try {
     $header = New-Object 'System.Collections.Generic.List[string]'
     $header.Add((Format-Invariant '{0} (Find-FileLock {1})' $ToolTitle $ScriptVersion))
     $header.Add(('対象: {0}' -f $targetFull))
-    if ($targetIsDir) { $header.Add((Format-Invariant '調べた数: ファイル {0:N0} 件  フォルダ {1:N0} 件   同時に問い合わせた数: {2}' $fileCount $dirCount $threadCount)) }
+    if ($targetIsDir) { $header.Add((Format-Invariant '調べた数: ファイル {0:N0} 件  フォルダ {1:N0} 件   同時に問い合わせた数: {2}' $fileCount $dirCount $usedThreads)) }
     $header.Add((Format-Invariant '{0}   {1:yyyy-MM-dd HH:mm:ss}   管理者: {2}' $machineName $startTime $(if ($isAdmin) { 'はい' } else { 'いいえ' })))
 
     $elapsed = Format-Duration $sw.Elapsed
