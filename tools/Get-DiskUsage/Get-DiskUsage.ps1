@@ -69,7 +69,7 @@
     設定ファイル monthly.ini に書いた条件で調べます。
 
 .NOTES
-    Get-DiskUsage 1.0.1
+    Get-DiskUsage 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -108,7 +108,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.0.2'
 $CsvFileTop    = 1000   # files.csv に残す件数
 $ProgressMs    = 250    # 進捗表示の間隔（ミリ秒）
 $Invariant     = [Globalization.CultureInfo]::InvariantCulture
@@ -132,9 +132,10 @@ function ConvertTo-LongPath([string]$FullPath) {
 }
 
 # 表示・保存用に \\?\ を外す
+# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
 function ConvertTo-DisplayPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
     return $FullPath
 }
 
@@ -186,11 +187,16 @@ function Get-ErrorText([Exception]$Exception) {
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
+# 5.1 は -NoTypeInformation を付けないと、CSV の先頭に型の情報（#TYPE）を書く。7 は既定で書かず、
+# 7.7 からは付けると「廃止された」と英語の警告を出すため、5.1 のときだけ付ける
+$CsvOptions = @{}
+if ($PSVersionTable.PSVersion.Major -lt 6) { $CsvOptions['NoTypeInformation'] = $true }
+
 # 5.1 と 7 のどちらでも BOM 付き UTF-8 で保存する（Export-Csv の -Encoding UTF8 は 7 だと BOM なしになる）。
 # 行が 0 件のときは見出しだけを書く
 function Save-Csv($Rows, [string[]]$Columns, [string]$FilePath) {
     if ($null -eq $Rows) { $Rows = @() }
-    $lines = @($Rows | ConvertTo-Csv -NoTypeInformation)
+    $lines = @($Rows | ConvertTo-Csv @CsvOptions)
     if ($lines.Count -eq 0) { $lines = @(($Columns | ForEach-Object { '"' + $_ + '"' }) -join ',') }
     [IO.File]::WriteAllLines($FilePath, [string[]]$lines, $Utf8Bom)
 }
@@ -494,13 +500,20 @@ $saveWarning = $null
 if (-not $NoCsv) {
     $baseDir = if ($outputText) { $outputText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
-        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）
+        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((ConvertTo-DisplayPath $baseDir))
+        # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（1 つの名前が長すぎるときなど、例外になるときはそのまま）
+        try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant 'DiskUsage_{0}_{1:yyyyMMdd_HHmmss}' $env:COMPUTERNAME $startTime
         $runDir  = Join-Path $baseDir $runName
-        # 中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする
+        # 中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする。
+        # 5.1 は 260 文字を超える保存先を通常の書き方では作れないため、\\?\ を付けて確かめ、作る
         $suffix = 1
-        while (Test-Path -LiteralPath $runDir) { $suffix++; $runDir = Join-Path $baseDir ('{0}_{1}' -f $runName, $suffix) }
-        [void][IO.Directory]::CreateDirectory($runDir)
+        while ([IO.Directory]::Exists((ConvertTo-LongPath $runDir)) -or [IO.File]::Exists((ConvertTo-LongPath $runDir))) {
+            $suffix++
+            $runDir = Join-Path $baseDir ('{0}_{1}' -f $runName, $suffix)
+        }
+        [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $runDir))
     } catch {
         $saveWarning = ('保存先に書き込めないため、結果は保存しません: {0}（{1}）' -f $baseDir, (Get-ErrorText (Get-InnerException $_.Exception))) + (Get-ConfigNote 'OutputFolder')
         $runDir = $null
@@ -663,7 +676,7 @@ try {
 } finally {
     Write-Progress -Activity '容量検索' -Completed
     if (-not $completed) {
-        if ($runDir) { try { [IO.Directory]::Delete($runDir) } catch { } }
+        if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir)) } catch { } }
         if (-not $fatal) { Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow }
     }
 }
@@ -753,7 +766,7 @@ try {
     if ($runDir) {
         Write-Progress -Activity '容量検索' -Status '結果を保存しています'
         try {
-            [IO.File]::WriteAllLines((Join-Path $runDir 'summary.txt'), [string[]]$lines, $Utf8Bom)
+            [IO.File]::WriteAllLines((ConvertTo-LongPath (Join-Path $runDir 'summary.txt')), [string[]]$lines, $Utf8Bom)
 
             # Excel の「標準」書式は 12 桁以上の数値を指数で表示するため、数値は 3 桁区切りで出す
             # （Excel は桁区切り付きの数値として読み込む）。行数が多いため、関数を呼ばずに書式を直接指定する
@@ -764,7 +777,7 @@ try {
                     [pscustomobject]@{ '順位' = $rank; 'フォルダ' = $row.Path; '階層' = $row.Depth; 'サイズ(MB)' = ($row.Size / 1MB).ToString('N2', $Invariant); 'サイズ(バイト)' = $row.Size.ToString('N0', $Invariant); 'ファイル数' = $row.Files.ToString('N0', $Invariant) }
                 }
             )
-            Save-Csv $rows @('順位', 'フォルダ', '階層', 'サイズ(MB)', 'サイズ(バイト)', 'ファイル数') (Join-Path $runDir 'folders.csv')
+            Save-Csv $rows @('順位', 'フォルダ', '階層', 'サイズ(MB)', 'サイズ(バイト)', 'ファイル数') (ConvertTo-LongPath (Join-Path $runDir 'folders.csv'))
 
             $rank = 0
             $rows = @(
@@ -774,7 +787,7 @@ try {
                     [pscustomobject]@{ '順位' = $rank; 'ファイル' = $filePath; 'サイズ(MB)' = ($row.Size / 1MB).ToString('N2', $Invariant); 'サイズ(バイト)' = $row.Size.ToString('N0', $Invariant); '最終更新日時' = $row.Time.ToString('yyyy/MM/dd HH:mm:ss', $Invariant); '拡張子' = (ConvertTo-ExcelText ([IO.Path]::GetExtension($filePath).ToLowerInvariant())) }
                 }
             )
-            Save-Csv $rows @('順位', 'ファイル', 'サイズ(MB)', 'サイズ(バイト)', '最終更新日時', '拡張子') (Join-Path $runDir 'files.csv')
+            Save-Csv $rows @('順位', 'ファイル', 'サイズ(MB)', 'サイズ(バイト)', '最終更新日時', '拡張子') (ConvertTo-LongPath (Join-Path $runDir 'files.csv'))
 
             $rank = 0
             $rows = @(
@@ -783,9 +796,9 @@ try {
                     [pscustomobject]@{ '順位' = $rank; '拡張子' = (ConvertTo-ExcelText $row.Path); 'サイズ(MB)' = ($row.Size / 1MB).ToString('N2', $Invariant); 'サイズ(バイト)' = $row.Size.ToString('N0', $Invariant); 'ファイル数' = $row.Files.ToString('N0', $Invariant) }
                 }
             )
-            Save-Csv $rows @('順位', '拡張子', 'サイズ(MB)', 'サイズ(バイト)', 'ファイル数') (Join-Path $runDir 'extensions.csv')
+            Save-Csv $rows @('順位', '拡張子', 'サイズ(MB)', 'サイズ(バイト)', 'ファイル数') (ConvertTo-LongPath (Join-Path $runDir 'extensions.csv'))
 
-            Save-Csv $skipped @('理由', 'パス', '詳細') (Join-Path $runDir 'skipped.csv')
+            Save-Csv $skipped @('理由', 'パス', '詳細') (ConvertTo-LongPath (Join-Path $runDir 'skipped.csv'))
         } catch {
             $saveError = Get-ErrorText (Get-InnerException $_.Exception)
         }
@@ -798,7 +811,7 @@ try {
 } finally {
     if (-not $finished -or $saveError) {
         # 消すのは、このツールが作った保存先のフォルダだけ
-        if ($runDir) { try { [IO.Directory]::Delete($runDir, $true) } catch { } }
+        if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
         if (-not $finished) { Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow }
     }
 }

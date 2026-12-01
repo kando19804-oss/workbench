@@ -281,7 +281,9 @@ try {
     Assert-Equal '実行ファイル（大文字と小文字は問わない）' ($row.'実行ファイル' -eq $lpath) 'True'
     Assert-Equal '起動日時（yyyy/MM/dd HH:mm:ss）' $row.'起動日時' $lstart.ToString('yyyy/MM/dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
     Assert-Equal 'コマンドラインは CSV にだけ書く' ('{0}/{1}/{2}' -f $row.'コマンドライン'.Contains($marker), $x.Summary.Contains($marker), $run.Log.Contains($marker)) 'True/False/False'
-    Assert-Equal 'summary の 1 行目' $x.Lines[0] 'ポート使用プロセス特定 (Get-PortProcess 1.0.1)'
+    Assert-Equal 'summary の 1 行目' $x.Lines[0] 'ポート使用プロセス特定 (Get-PortProcess 1.0.2)'
+    # 7.7 は -NoTypeInformation に「廃止された」と英語の警告を出し、CSV を保存するたびに表示していた（1.0.2 で直した）
+    Assert-Equal 'CSV を保存しても警告を出さない（7.7 の -NoTypeInformation）' ($run.Log -match 'NoTypeInformation|廃止|obsolete') 'False'
     Assert-Equal 'summary の 2 行目' ([regex]::IsMatch($x.Lines[1], ('^対象: {0}   \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}   管理者: {1}$' -f [regex]::Escape([Environment]::MachineName), $(if ($isAdmin) { 'はい' } else { 'いいえ' })))) 'True'
     Assert-Equal '条件の行' (Get-ConditionText $run.Log) "ポート $P   TCP は待ち受けのみ"
     Assert-Equal '該当の行' (Get-CountText $run.Log) '該当 3 件（プロセス 1 個）'

@@ -37,6 +37,7 @@
 
 .PARAMETER Ascii
     罫線（├─ └─ │）の代わりに、ASCII 文字（+-- \-- |）で描きます。
+    指定しなくても、罫線を半角の幅で描く画面（Windows ターミナルなど）では、画面のツリーだけ半角の幅でそろう形（├── │   └──）で描きます。
 
 .PARAMETER OutputFolder
     結果の保存先。省略すると、スクリプトと同じフォルダに保存します。
@@ -73,7 +74,7 @@
     設定ファイル project.ini に書いた条件で出力します。
 
 .NOTES
-    Get-FolderTree 1.0.1
+    Get-FolderTree 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -114,7 +115,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.0.2'
 $ScreenLines   = 500    # 画面に表示するツリーの行数（保存するときだけ。超えた分はファイルを見てもらう）
 $ProgressMs    = 250    # 進捗表示の間隔（ミリ秒）
 $Invariant     = [Globalization.CultureInfo]::InvariantCulture
@@ -140,10 +141,30 @@ function ConvertTo-LongPath([string]$FullPath) {
 }
 
 # 表示・保存用に \\?\ を外す
+# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
 function ConvertTo-DisplayPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
     return $FullPath
+}
+
+# 画面が罫線を半角の幅で描くかどうか。Windows ターミナルや VS Code のターミナルは半角の幅で描く。Windows PowerShell のウィンドウ
+# （conhost）は、全角の幅で描くもの（以前の Windows）と、半角の幅で描くもの（Windows 11 の新しいビルド。コード ページが 932 でも、
+# ※ や … は全角の幅なのに罫線だけ半角の幅になる）がある。画面の種類やコード ページでは決められないため、行の頭に罫線を 1 文字書いて、
+# カーソルが何文字分進んだかを測る（測ったら空白で消す）。出力をリダイレクトしているとき（ファイルに書くときなど）は、書かずに今までの形にする
+function Test-NarrowBoxDrawing {
+    if (-not $OnWindows) { return $false }
+    try {
+        if ([Console]::IsOutputRedirected) { return $false }
+        [Console]::Write("`r")
+        $start = [Console]::CursorLeft
+        [Console]::Write([string][char]0x251C)   # ├
+        $width = [Console]::CursorLeft - $start
+        [Console]::Write("`r  `r")
+        return $width -eq 1
+    } catch {
+        return $false
+    }
 }
 
 function Format-Size([long]$Bytes) {
@@ -181,11 +202,16 @@ function Get-ErrorText([Exception]$Exception) {
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
+# 5.1 は -NoTypeInformation を付けないと、CSV の先頭に型の情報（#TYPE）を書く。7 は既定で書かず、
+# 7.7 からは付けると「廃止された」と英語の警告を出すため、5.1 のときだけ付ける
+$CsvOptions = @{}
+if ($PSVersionTable.PSVersion.Major -lt 6) { $CsvOptions['NoTypeInformation'] = $true }
+
 # 5.1 と 7 のどちらでも BOM 付き UTF-8 で保存する（Export-Csv の -Encoding UTF8 は 7 だと BOM なしになる）。
 # 行が 0 件のときは見出しだけを書く
 function Save-Csv($Rows, [string[]]$Columns, [string]$FilePath) {
     if ($null -eq $Rows) { $Rows = @() }
-    $lines = @($Rows | ConvertTo-Csv -NoTypeInformation)
+    $lines = @($Rows | ConvertTo-Csv @CsvOptions)
     if ($lines.Count -eq 0) { $lines = @(($Columns | ForEach-Object { '"' + $_ + '"' }) -join ',') }
     [IO.File]::WriteAllLines($FilePath, [string[]]$lines, $Utf8Bom)
 }
@@ -533,13 +559,20 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outputText) { $outputText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
-        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）
+        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((ConvertTo-DisplayPath $baseDir))
+        # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（1 つの名前が長すぎるときなど、例外になるときはそのまま）
+        try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant 'FolderTree_{0}_{1:yyyyMMdd_HHmmss}' $env:COMPUTERNAME $startTime
         $runDir  = Join-Path $baseDir $runName
-        # 中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする
+        # 中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする。
+        # 5.1 は 260 文字を超える保存先を通常の書き方では作れないため、\\?\ を付けて確かめ、作る
         $suffix = 1
-        while (Test-Path -LiteralPath $runDir) { $suffix++; $runDir = Join-Path $baseDir ('{0}_{1}' -f $runName, $suffix) }
-        [void][IO.Directory]::CreateDirectory($runDir)
+        while ([IO.Directory]::Exists((ConvertTo-LongPath $runDir)) -or [IO.File]::Exists((ConvertTo-LongPath $runDir))) {
+            $suffix++
+            $runDir = Join-Path $baseDir ('{0}_{1}' -f $runName, $suffix)
+        }
+        [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $runDir))
     } catch {
         $saveWarning = ('保存先に書き込めないため、結果は保存しません: {0}（{1}）' -f $baseDir, (Get-ErrorText (Get-InnerException $_.Exception))) + (Get-ConfigNote 'OutputFolder')
         $runDir = $null
@@ -710,7 +743,7 @@ try {
 } finally {
     Write-Progress -Activity 'フォルダツリー出力' -Completed
     if (-not $completed) {
-        if ($runDir) { try { [IO.Directory]::Delete($runDir) } catch { } }
+        if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir)) } catch { } }
         if (-not $fatal) { Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow }
     }
 }
@@ -731,23 +764,45 @@ try {
     } else {
         $glyph = @{ Tee = '├─'; Last = '└─'; Pipe = '│  '; Blank = '    '; More = '…' }
     }
+    # Windows ターミナル（Windows 11 の既定の画面）などは罫線を半角の幅で描くため、全角幅で組んだ罫線では縦の線がずれる。
+    # そういう画面にだけ、半角の幅でそろう並べ方（-Ascii と同じ形）で組んだ行を出す。保存するファイルは Word や Excel に貼るため、上の並べ方のまま
+    $screenGlyph = $null
+    if (-not $Ascii -and (Test-NarrowBoxDrawing)) {
+        $screenGlyph = @{ Tee = '├── '; Last = '└── '; Pipe = '│   '; Blank = '    '; More = '…' }
+    }
 
     $treeLines = New-Object 'System.Collections.Generic.List[string]'
+    $screenTree = $treeLines   # 画面に出す行（並べ方が同じときは、保存する行をそのまま使う）
+    if ($screenGlyph) { $screenTree = New-Object 'System.Collections.Generic.List[string]' }
     $itemRows  = New-Object 'System.Collections.Generic.List[object]'
-    $lineStack = New-Object 'System.Collections.Generic.Stack[object]'   # (行, 罫線の前置き, 最後の子かどうか)
-    $treeLines.Add($target + (Get-NodeSuffix $rootNode))
-    $lineStack.Push(($rootNode, $null, $true))
+    $lineStack = New-Object 'System.Collections.Generic.Stack[object]'   # (行, 罫線の前置き, 最後の子かどうか, 画面の罫線の前置き)
+    $rootLine = $target + (Get-NodeSuffix $rootNode)
+    $treeLines.Add($rootLine)
+    if ($screenGlyph) { $screenTree.Add($rootLine) }
+    $lineStack.Push(($rootNode, $null, $true, $null))
     while ($lineStack.Count -gt 0) {
         $frame  = $lineStack.Pop()
         $item   = $frame[0]
         $prefix = $frame[1]
+        $childScreen = $null
         if ($null -ne $prefix) {
-            $head = $prefix + $(if ($frame[2]) { $glyph.Last } else { $glyph.Tee })
-            if ($item.IsMore) { $treeLines.Add($head + $glyph.More); continue }
-            $treeLines.Add($head + $item.Name + (Get-NodeSuffix $item))
-            $childPrefix = $prefix + $(if ($frame[2]) { $glyph.Blank } else { $glyph.Pipe })
+            $mark = if ($frame[2]) { 'Last' } else { 'Tee' }
+            $head = $prefix + $glyph[$mark]
+            $screenHead = if ($screenGlyph) { $frame[3] + $screenGlyph[$mark] } else { $null }
+            if ($item.IsMore) {
+                $treeLines.Add($head + $glyph.More)
+                if ($screenGlyph) { $screenTree.Add($screenHead + $screenGlyph.More) }
+                continue
+            }
+            $body = $item.Name + (Get-NodeSuffix $item)
+            $treeLines.Add($head + $body)
+            if ($screenGlyph) { $screenTree.Add($screenHead + $body) }
+            $tail = if ($frame[2]) { 'Blank' } else { 'Pipe' }
+            $childPrefix = $prefix + $glyph[$tail]
+            if ($screenGlyph) { $childScreen = $frame[3] + $screenGlyph[$tail] }
         } else {
             $childPrefix = ''
+            if ($screenGlyph) { $childScreen = '' }
         }
 
         # Excel の「標準」書式は 12 桁以上の数値を指数で表示するため、数値は 3 桁区切りで出す。
@@ -767,7 +822,7 @@ try {
 
         if ($item.IsDir) {
             $kids = Get-ChildList $item
-            for ($i = $kids.Count - 1; $i -ge 0; $i--) { $lineStack.Push(($kids[$i], $childPrefix, ($i -eq $kids.Count - 1))) }
+            for ($i = $kids.Count - 1; $i -ge 0; $i--) { $lineStack.Push(($kids[$i], $childPrefix, ($i -eq $kids.Count - 1), $childScreen)) }
         }
     }
 
@@ -813,10 +868,10 @@ try {
     if ($runDir) {
         Write-Progress -Activity 'フォルダツリー出力' -Status '結果を保存しています'
         try {
-            [IO.File]::WriteAllLines((Join-Path $runDir 'tree.txt'), [string[]]$treeLines, $Utf8Bom)
-            [IO.File]::WriteAllLines((Join-Path $runDir 'summary.txt'), [string[]](@($header) + '' + @($treeLines)), $Utf8Bom)
-            Save-Csv $itemRows @('種類', 'パス', '名前', '階層', 'サイズ(MB)', 'サイズ(バイト)', 'ファイル数', '最終更新日時', '状態') (Join-Path $runDir 'items.csv')
-            Save-Csv $skipped @('理由', 'パス', '詳細') (Join-Path $runDir 'skipped.csv')
+            [IO.File]::WriteAllLines((ConvertTo-LongPath (Join-Path $runDir 'tree.txt')), [string[]]$treeLines, $Utf8Bom)
+            [IO.File]::WriteAllLines((ConvertTo-LongPath (Join-Path $runDir 'summary.txt')), [string[]](@($header) + '' + @($treeLines)), $Utf8Bom)
+            Save-Csv $itemRows @('種類', 'パス', '名前', '階層', 'サイズ(MB)', 'サイズ(バイト)', 'ファイル数', '最終更新日時', '状態') (ConvertTo-LongPath (Join-Path $runDir 'items.csv'))
+            Save-Csv $skipped @('理由', 'パス', '詳細') (ConvertTo-LongPath (Join-Path $runDir 'skipped.csv'))
         } catch {
             $saveError = Get-ErrorText (Get-InnerException $_.Exception)
         }
@@ -831,7 +886,7 @@ try {
     Write-Host ''
     # 保存できなかったときは、ほかに見る場所がないので全部表示する
     $shown = if ($runDir -and -not $saveError -and $treeLines.Count -gt $ScreenLines) { $ScreenLines } else { $treeLines.Count }
-    for ($i = 0; $i -lt $shown; $i++) { Write-Host $treeLines[$i] }
+    for ($i = 0; $i -lt $shown; $i++) { Write-Host $screenTree[$i] }
     if ($shown -lt $treeLines.Count) {
         Write-Host (Format-Invariant '（ほか {0:N0} 行は tree.txt を参照してください）' ($treeLines.Count - $shown)) -ForegroundColor Yellow
     }
@@ -842,7 +897,7 @@ try {
 } finally {
     if (-not $finished -or $saveError) {
         # 消すのは、このツールが作った保存先のフォルダだけ
-        if ($runDir) { try { [IO.Directory]::Delete($runDir, $true) } catch { } }
+        if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
         if (-not $finished) { Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow }
     }
 }

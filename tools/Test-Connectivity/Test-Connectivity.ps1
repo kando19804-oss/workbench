@@ -64,7 +64,7 @@
     5 秒ごとに確かめ続け、判定が変わったときだけ表示します。Ctrl+C で止めます。
 
 .NOTES
-    Test-Connectivity 1.0.1
+    Test-Connectivity 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -101,7 +101,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.0.2'
 $BatchSize     = 50    # 同時に確かめる対象の数（相手やネットワークに負荷をかけすぎないため）
 $PollMs        = 10    # 非同期の処理が終わったかを見回る間隔（ミリ秒）
 $SioTcpInitialRto = 0x98000011   # SIO_TCP_INITIAL_RTO（SYN を送り直す回数を、このツールの接続だけ変える。Windows 8 / Server 2012 から）
@@ -170,11 +170,16 @@ function ConvertTo-ExcelText([string]$Text) {
     return '="' + $Text.Replace('"', '""') + '"'
 }
 
+# 5.1 は -NoTypeInformation を付けないと、CSV の先頭に型の情報（#TYPE）を書く。7 は既定で書かず、
+# 7.7 からは付けると「廃止された」と英語の警告を出すため、5.1 のときだけ付ける
+$CsvOptions = @{}
+if ($PSVersionTable.PSVersion.Major -lt 6) { $CsvOptions['NoTypeInformation'] = $true }
+
 # 5.1 と 7 のどちらでも BOM 付き UTF-8 で保存する（Export-Csv の -Encoding UTF8 は 7 だと BOM なしになる）。
 # 行が 0 件のときは見出しだけを書く
 function Save-Csv($Rows, [string[]]$Columns, [string]$FilePath) {
     if ($null -eq $Rows) { $Rows = @() }
-    $lines = @($Rows | ConvertTo-Csv -NoTypeInformation)
+    $lines = @($Rows | ConvertTo-Csv @CsvOptions)
     if ($lines.Count -eq 0) { $lines = @(($Columns | ForEach-Object { '"' + $_ + '"' }) -join ',') }
     [IO.File]::WriteAllLines($FilePath, [string[]]$lines, $Utf8Bom)
 }
@@ -894,7 +899,7 @@ if (-not $NoSave) {
     $baseDir = if ($outputText) { $outputText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
         $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
-        # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
+        # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（1 つの名前が長すぎるときなど、例外になるときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant 'Connectivity_{0}_{1:yyyyMMdd_HHmmss}' $machineName $startTime
         $runDir  = Join-Path $baseDir $runName
@@ -1013,7 +1018,7 @@ if ($Repeat) {
                             '変化前' = $fromText; '変化後' = $toText; '詳細' = $detail
                         }
                         # 見出しは作ったときに書いたので、2 行目（値の行）だけを書き足す。BOM は先頭に 1 つだけにする
-                        $csvLine = @($row | ConvertTo-Csv -NoTypeInformation)[1]
+                        $csvLine = @($row | ConvertTo-Csv @CsvOptions)[1]
                         [IO.File]::AppendAllText($changesPath, $csvLine + "`r`n", $Utf8NoBom)
                     } catch {
                         $saveError = Get-ErrorText (Get-InnerException $_.Exception)

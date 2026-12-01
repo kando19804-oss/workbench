@@ -61,7 +61,7 @@
     共有名も変わったときに、\\192.168.1.10\営業 の下を \\192.168.2.20\sales の下に置き換えます。
 
 .NOTES
-    Update-ShortcutTarget 1.0.1
+    Update-ShortcutTarget 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -101,7 +101,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion  = '1.0.1'
+$ScriptVersion  = '1.0.2'
 $ToolTitle      = 'ショートカットのリンク先置き換え'
 $ScreenRows     = 200       # 画面に表示するショートカットの件数（保存するときだけ。超えた分はファイルを見てもらう）
 $ProgressMs     = 250       # 進捗表示の間隔（ミリ秒）
@@ -1129,6 +1129,7 @@ $unexpected    = $false
 $saveError     = $null
 $replaceStarted = $false
 $answeredNo    = $false
+$asking        = $false   # 確認の入力を待っている間（Ctrl+C で止まったときに、確認の行の後ろで改行するため）
 $currentItem   = $null
 $sortedItems   = @()
 $lines         = New-Object 'System.Collections.Generic.List[string]'   # summary.txt に書く行
@@ -1472,12 +1473,14 @@ try {
                 Stop-IfCtrlC
                 Disable-CtrlCInput
                 $answer = ''
+                $asking = $true
                 while ($answer -notmatch '^[YyNnＹｙＮｎ]') {
                     # -NonInteractive で起動されていると、Read-Host は英語のエラーで止まる
                     try { $answer = Read-Host '置き換えますか？ [Y] はい  [N] いいえ' } catch { Stop-WithError $cannotAsk }
                     if ($null -eq $answer) { Stop-WithError $cannotAsk }   # 入力が終わっている（リダイレクトされた入力の終わり）
                     $answer = $answer.Trim()
                 }
+                $asking = $false
             }
             if ($answer -match '^[NnＮｎ]') {
                 $answeredNo = $true
@@ -1614,6 +1617,8 @@ try {
             Write-Host ('{0}。それまでに置き換えたショートカットと、控えたファイルは残っています: {1}' -f $stopText, $runDir) -ForegroundColor Yellow
         } else {
             if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
+            # 5.1 と 7 は、確認の入力を Ctrl+C でやめたときに改行しない。確認の行（「…[N] いいえ:」）に続けて表示しないようにする
+            if ($asking) { Write-Host '' }
             if ($unexpected) { Write-Host 'エラーで止まりました。結果は保存していません。' -ForegroundColor Yellow }
             else { Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow }
         }

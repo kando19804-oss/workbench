@@ -468,6 +468,36 @@ try {
         Write-Skip '保存の途中で Ctrl+C' 'summary.txt ができる前に保存まで終わったため、途中で止められなかった'
     }
 
+    Write-Section '1.0.2: 保存先（260 文字を超える・\\?\ 付き・\\?\Volume{…}）と、7.7 の警告'
+    $small = Join-Path $workRoot 'small'
+    New-SizedFile "$small\a.bin" 1234
+    # 5.1 は 260 文字を超える保存先を作れず、「保存先に書き込めない」の警告で保存しなかった
+    $longOut = "$workRoot\" + ('O' * 120) + '\' + ('P' * 120)
+    $longLog = ConvertTo-FlatText (& $Exe -NoProfile -ExecutionPolicy Bypass -File $tool -Path $small -OutputFolder $longOut 2>&1 | Out-String)
+    $longCode = $LASTEXITCODE
+    $longRuns = @(); try { $longRuns = @([IO.Directory]::GetDirectories('\\?\' + $longOut)) } catch { }
+    $longFiles = if ($longRuns.Count -eq 1) { Join-Sorted ([IO.Directory]::GetFiles($longRuns[0]) | ForEach-Object { [IO.Path]::GetFileName($_) }) } else { '(なし)' }
+    Assert-Equal '-OutputFolder が 260 文字を超えても保存する' ('{0}/{1}/{2}' -f $longCode, $longFiles, $longLog.Contains('書き込めない')) '0/extensions.csv,files.csv,folders.csv,skipped.csv,summary.txt/False'
+    Assert-Equal '長い保存先の表示に \\?\ を付けない' $longLog.Contains("保存先: $longOut\DiskUsage_") 'True'
+    # 7.7 は -NoTypeInformation に「廃止された」と英語の警告を出し、CSV を保存するたびに表示していた
+    Assert-Equal 'CSV を保存しても警告を出さない（7.7 の -NoTypeInformation）' ($longLog -match 'NoTypeInformation|廃止|obsolete') 'False'
+    # 5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、英語の警告で保存しなかった
+    $prefixOut = Join-Path $workRoot 'prefix_out'
+    $prefixLog = ConvertTo-FlatText (& $Exe -NoProfile -ExecutionPolicy Bypass -File $tool -Path $small -OutputFolder ('\\?\' + $prefixOut) 2>&1 | Out-String)
+    Assert-Equal '\\?\ 付きの -OutputFolder' ('{0}/{1}/{2}' -f $LASTEXITCODE, [bool](Get-RunDir $prefixOut), $prefixLog.Contains("保存先: $prefixOut\DiskUsage_")) '0/True/True'
+    # \\?\Volume{…}\ から \\?\ を外して相対パスにし、現在のフォルダの下に保存していた
+    $volume = ''
+    try { $volume = ((& mountvol.exe $workRoot.Substring(0, 3) /L) | Out-String).Trim() } catch { }
+    if ($volume -match '^\\\\\?\\Volume\{[0-9A-Fa-f-]+\}\\$') {
+        $volCwd = Join-Path $workRoot 'vol_cwd'
+        $volOut = Join-Path $workRoot 'vol_out'
+        [void][IO.Directory]::CreateDirectory($volCwd)
+        $run = Invoke-From $volCwd @('-Path', $small, '-OutputFolder', ($volume + $volOut.Substring(3)))
+        Assert-Equal '\\?\Volume{…} の -OutputFolder' ('{0}/{1}/{2}' -f $run.Code, [bool](Get-RunDir $volOut), @(Get-ChildItem -LiteralPath $volCwd -Force).Count) '0/True/0'
+    } else {
+        Write-Skip '\\?\Volume{…} の -OutputFolder' ('ボリュームの名前を取れないため: {0}' -f $volume)
+    }
+
     Write-Section '設定ファイル（-ConfigFile）'
     $cwd = Join-Path $workRoot 'cwd'
     [void][IO.Directory]::CreateDirectory($cwd)

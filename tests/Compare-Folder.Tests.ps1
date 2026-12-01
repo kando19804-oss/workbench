@@ -195,7 +195,10 @@ function Add-Deny([string]$Path, [string]$Rights) {
 
 # スナップショットを、ツールと同じ形（すべての値を引用符で囲む、BOM 付き UTF-8）で書き直す
 function Save-Snapshot($Rows, [string]$FilePath) {
-    $lines = @($Rows | ConvertTo-Csv -NoTypeInformation)
+    # 7.7 は -NoTypeInformation を付けると「廃止された」と警告を出すため、5.1 のときだけ付ける
+    $csvOptions = @{}
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $csvOptions['NoTypeInformation'] = $true }
+    $lines = @($Rows | ConvertTo-Csv @csvOptions)
     [IO.File]::WriteAllLines($FilePath, [string[]]$lines, (New-Object Text.UTF8Encoding $true))
 }
 

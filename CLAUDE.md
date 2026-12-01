@@ -143,7 +143,7 @@ Windows のサーバー・クライアントを扱う SE・運用担当向けの
 - 属性の読み取りだけ（`FILE_READ_ATTRIBUTES`）で開いたハンドルは、共有の制限の対象にならない。ほかのプロセスが共有なしで開いていても開け、開いていても、ほかのプロセスの削除や名前の変更を止めない。押さえておくときは、`DELETE` などの権限を付け、共有に `FILE_SHARE_DELETE` を含めずに開く
 - 中のファイルを開いている最中でも、別のプロセスからは親のフォルダの名前を変えられる（同じプロセスからは拒否される）。空のフォルダは、開いたままでも、その場でジャンクションに変えられる（`FSCTL_SET_REPARSE_POINT`）。親のフォルダを開いて押さえても、確かめた後で途中のフォルダを差し替えられるのは防げない。削除・移動は、対象を 1 件ずつ開き、`GetFinalPathNameByHandle` で実際の場所を確かめてから、開いたまま行う（Remove-OldFile を参照）
 - `SetFileInformationByHandle` の `FileRenameInfo` で移すときは、移す先のパスを `\\?\` ではなく `\??\` で始める（Windows の内部の書き方。`MoveFileEx` も中でこの形にしている）
-- `Read-Host` の入力を Ctrl+C でやめると、改行しない（5.1 と 7 の両方）。止まったときのメッセージが確認の行（「…[N] いいえ:」）に続いて出るので、確認を待っている間だけ印を立て、止まったときは先に改行する（Remove-OldFile 1.0.0 で直した。Update-ShortcutTarget・Convert-TextEncoding 1.0.1 は未対応）
+- `Read-Host` の入力を Ctrl+C でやめると、改行しない（5.1 と 7 の両方）。止まったときのメッセージが確認の行（「…[N] いいえ:」）に続いて出るので、確認を待っている間だけ印を立て、止まったときは先に改行する（Remove-OldFile 1.0.0、Update-ShortcutTarget・Convert-TextEncoding 1.0.2 で直した）。確認を待っている間の Ctrl+C は `exit` を通らないので、終了コードは 0 になる
 - ACL は `GetFileSecurity` ではなく `GetNamedSecurityInfo` で読む。`GetFileSecurity` はディスクの上の形をそのまま返し、継承の印（`ID`）のない古い形の ACL では、親から継承した設定も「このフォルダで設定した」に見える。`GetNamedSecurityInfo` は親と見比べて印を付け直す（エクスプローラーと同じ見え方）。PowerShell 7 には `DirectoryInfo.GetAccessControl` がない（`[IO.FileSystemAclExtensions]` を使う）
 - 古い形の ACL はめずらしくない。Windows Server の `C:\` と、フォーマットしたままのドライブのルートには自動継承の印（`AI`）がなく、その下に作ったフォルダは継承の印のない形になる（Windows 11 の `C:\` は `D:PAI` だが、`%TEMP%` の下も古い形）
 - 共有のルート（`\\fs01\営業` そのもの）を共有越しに `GetNamedSecurityInfo` で読むと、親をたどれないため、古い形の ACL では継承の印を付け直せず、すべて「このフォルダ」の設定になる。管理共有越し（`\\fs01\D$\share\営業`）なら親をたどれる（Get-FolderPermission の実機確認で見つけた）
@@ -155,7 +155,13 @@ Windows のサーバー・クライアントを扱う SE・運用担当向けの
 - WinNT プロバイダーで読んだグループのメンバーのオブジェクトは、`UserFlags` を持たない。ユーザーの `AdsPath` で開き直して読む
 - `LookupAccountSid`（.NET の `Translate` も）は、組み込みのローカルアカウント（Administrator・Guest など）のドメインを小文字のホスト名（`pc01\Administrator`）で返し、自分で作ったアカウントは大文字（`PC01\user1`）で返す
 - ローカルのアカウント（`FS01\Administrator`）で実行すると、ドメインに参加している PC でも、ADSI のサーバーレスのバインド（`LDAP://<SID=…>`）が「指定されたドメインがないか、またはアクセスできません。」になる。`[ADSI]` のプロパティを読むだけだと、エラーにならずに空を返す
-- 幅のあいまいな文字（`※` `…`、罫線の `│` `├─` など）は、Windows PowerShell のウィンドウ（conhost）では 2 文字分、Windows ターミナル（Windows 11 の既定の画面）では 1 文字分で描かれる。列をそろえる表の途中で使うと、後ろの列が行ごとにずれる。表の中は ASCII と全角の文字（かな・漢字・`（）` など）だけにする（Measure-Performance は目安の印を `*`、切った名前を `...` にした）。行の頭に置いて後ろに列のない `※` `■` はかまわない
+- 幅のあいまいな文字（`※` `…`、罫線の `│` `├─` など）は、Windows PowerShell のウィンドウ（conhost）では 2 文字分、Windows ターミナル（Windows 11 の既定の画面）では 1 文字分で描かれる。列をそろえる表の途中で使うと、後ろの列が行ごとにずれる。表の中は ASCII と全角の文字（かな・漢字・`（）` など）だけにする（Measure-Performance は目安の印を `*`、切った名前を `...` にした。Get-LogonHistory 1.0.3・Get-RebootHistory 1.0.1 も `...` にした）。行の頭に置いて後ろに列のない `※` `■` はかまわない
+- ただし罫線（`├` `─` `│` `└`、U+2500 台）は、Windows 11 の新しいビルド（26300 で確認）の conhost では、コード ページが 932 でも 1 文字分になる（`※` `…` は 2 文字分のまま）。字形は全角の幅のままなので、後ろの文字に重なり、Windows の `tree` コマンドの罫線も重なって崩れる。画面がどちらの幅で描くかは、ウィンドウの種類（`WT_SESSION`、ウィンドウのクラス名の `PseudoConsoleWindow`）でもコード ページでも決められない。行の頭で `[Console]::Write` で 1 文字書き、`[Console]::CursorLeft` が何文字分進んだかを測って、空白で消す（2 ミリ秒ほど。Get-FolderTree 1.0.2 を参照）。出力をリダイレクトしているとき（`[Console]::IsOutputRedirected`）は書かない。`IsOutputRedirected` はプロセスの出力しか見ないので、PowerShell の中の `*>` でファイルに書くときは画面と区別できない
+- 環境変数 `WT_SESSION` は、Windows ターミナルの中かどうかの判定に使えない。スタート メニュー・Win+R・.cmd のダブルクリックで開いて、既定の端末として Windows ターミナルに渡ったときは付かず、Windows ターミナルから開いた conhost のウィンドウには引き継がれる
+- Windows の関数を呼ぶのに Add-Type を使うと、5.1 は C# のコンパイルに 1 秒ほどかかる（7 は 0.3 秒）。1 つ 2 つの関数なら、`Reflection.Emit` の `DefinePInvokeMethod` でその場で定義すると 0.1 秒で済む（5.1 と 7 の両方で動く）
+- 5.1 の `Join-Path` は、`\\?\` 付きのパスで例外（引数 drive が null）を出す。`\\?\` を外してから扱う。ただし `\\?\Volume{…}\` から外すと相対パスになり、現在のフォルダ（タスクスケジューラから起動すると System32）の下を指す。外すのは、後ろがドライブ文字（`\\?\C:`）か `UNC\` のときだけにする
+- PowerShell 7.7 は、`ConvertTo-Csv`・`Export-Csv` の `-NoTypeInformation` に「廃止された」と英語の警告を出す（CSV を保存するたびに出る）。7 は既定で型の情報（`#TYPE`）を書かないので、5.1 のときだけスプラットで付ける（Get-DiskUsage など 5 本を 1.0.2 で直した）
+- Windows 標準のタスクの作成者・説明は、`$(@%SystemRoot%\system32\accounthealth.dll,-100)` のような DLL の文字列を指す形で登録されていて、タスクスケジューラの API（COM）が読んだ文字に直して返す。指す先の DLL にその文字列がないもの（Autopilot・AppListBackup など）は、Windows も直せずそのまま返す（`SHLoadIndirectString` も失敗する）。トリガーの種類 12 は `WnfStateChangeTrigger`（Windows の内部の状態が変わったときに動く）で、名前（`id`）を持たないものが多い
 - 性能カウンターの主なもの（Processor・Memory など）は、日本語の Windows でも英語の名前のまま（日本語の名前は 13,693 個中 238 個）。`PdhAddEnglishCounter` は 5.1・7・32 ビットで使える。ただし新しい形式のカウンター（セットの名前が日本語の `WMIPrvSE の正常性状態` など）は、`PdhAddEnglishCounter` でも表示の言語の名前でしか見つからない（表示の言語が英語の 5.1 では英語、7 では日本語の名前で見つかった）
 - 性能カウンターの `Network Interface` には、Hyper-V の vEthernet や VPN（Tailscale）の仮想のアダプターが出ない（Windows 11。`Network Adapter` には出る）。物理のアダプターだけを数えるので、ホストの通信を二重に数えないが、内部の仮想スイッチの中だけの通信は数えない
 
@@ -188,6 +194,7 @@ Windows のサーバー・クライアントを扱う SE・運用担当向けの
 - `[powershell]::Create()` の `Stop()` は、動いている最中に呼んでも、取りこぼして最後まで動き続けることがある（5.1 でも 7 でも。Convert-TextEncoding のテストの条件で 10 回に 5 回）。止まることを確かめる項目は、1 回の結果で判定せず、何度か試す
 - pwsh から `Start-Process powershell.exe` で 5.1 を起動すると、7 のモジュールの場所（`PSModulePath`）を引き継ぎ、`Get-FileHash` や `Get-Acl` が「モジュールを読み込むことができません」になる。わざとバグのテストを 5.1 で並べて流すときは、`powershell.exe` から起動する
 - どの処理に時間がかかっているかは、ツールを `[powershell]::Create()` で動かし、`Streams.Progress` の表示が変わった時刻を記録すると、ツールを変えずに測れる。Ctrl+C の合図にする表示が出るまでの秒数も、これで測る
+- 画面（文字を何文字分の幅で描くか）で表示を変えるツールは、テストではツールの出力を受け取る（リダイレクトする）ため、判定が働かない。判定を書き換えたコピーで確かめ、本物の画面は `Start-Process` で開いたウィンドウ（既定の端末で開く Windows ターミナルと、`conhost.exe powershell.exe` で開く conhost）と `Start-Transcript` で確かめる（`tests/Get-FolderTree.Tests.ps1` を参照。`[Console]::Write` で書いた文字は記録に残らない）。ただし、画面にどう見えるか（字形の重なりなど）は記録では分からない。実機確認で、画面のスクリーンショットを見せてもらう（Get-FolderTree 1.0.2 は、conhost は全角の幅で描くという前提で作り、実機の画面で崩れているのを見て直した）
 - 本物の状態の結果に、ツールが訳していない英語の値（`Unknown` など）が残っていないかを確かめる。Get-ServerInventory は、管理者でないときにサービスのスタートアップが `Unknown` のまま CSV に出ていたのを、テストの環境（管理者でない）で毎回出ていたのに見逃し、実機確認の一般ユーザーの実行で見つけた
 - 共有フォルダを 2 つのサーバーに見立てるときは、この PC の管理共有の `\\127.0.0.1\C$` と `\\localhost\C$`（`\\<PC 名>\C$` も）を使う。管理者でない環境でも開ける。`127.0.0.2` はすぐに 1231（届かない）を返すので、つながらないサーバーに使える（外へは通信しない）
 - `icacls /deny ... (W)` の W には同期（SYNCHRONIZE）も含まれ、読むこともできなくなる。書き込みだけを拒否するときは `(WD,AD)` にする

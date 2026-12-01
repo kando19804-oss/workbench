@@ -789,11 +789,13 @@ try {
 
     Write-Section '画面と summary.txt'
     Assert-Equal '画面: 再起動の行' (Get-TableRow $x.Lines '2026-06-03 22:00') '2026-06-03 22:00 22:02 0:01:30 再起動 CORP\yamada shutdown コマンド: アプリの設定変更'
-    Assert-Equal '画面: 違う日の起動は月日と時刻・35 桁で切る' (Get-TableRow $x.Lines '2026-06-11 23:00') '2026-06-11 23:00 06-12 08:00 8:59:30 シャットダウン CORP\suzuki スタート メニュー: Other (Unplann…'
+    Assert-Equal '画面: 違う日の起動は月日と時刻・35 桁で切る' (Get-TableRow $x.Lines '2026-06-11 23:00') '2026-06-11 23:00 06-12 08:00 8:59:30 シャットダウン CORP\suzuki スタート メニュー: Other (Unplan...'
     Assert-Equal '画面: 停止の記録がない' (Get-TableRow $x.Lines '（不明）') '（不明） 06-10 18:00 不明 停止の記録がありません'
-    Assert-Equal '画面: 入力された理由を先に書く' (Get-TableRow $x.Lines '2026-06-08 09:10') '2026-06-08 09:10 09:30 0:20:00 予期しない停止 入力された理由: UPS の故障 ／ 不…'
-    Assert-Equal '画面: 停止の途中で止まった' (Get-TableRow $x.Lines '2026-06-14 23:00') '2026-06-14 23:00 06-15 07:00 7:59:50 予期しない停止 CORP\admin シャットダウンの途中で停止（shutd…'
-    Assert-Equal '画面: Windows Update' (Get-TableRow $x.Lines '2026-06-05 03:00') '2026-06-05 03:00 03:05 0:04:30 再起動 NT AUTHORITY\SYSTEM Windows Update: オペレーティング …'
+    Assert-Equal '画面: 入力された理由を先に書く' (Get-TableRow $x.Lines '2026-06-08 09:10') '2026-06-08 09:10 09:30 0:20:00 予期しない停止 入力された理由: UPS の故障 ／ 不...'
+    Assert-Equal '画面: 停止の途中で止まった' (Get-TableRow $x.Lines '2026-06-14 23:00') '2026-06-14 23:00 06-15 07:00 7:59:50 予期しない停止 CORP\admin シャットダウンの途中で停止（shut...'
+    Assert-Equal '画面: Windows Update' (Get-TableRow $x.Lines '2026-06-05 03:00') '2026-06-05 03:00 03:05 0:04:30 再起動 NT AUTHORITY\SYSTEM Windows Update: オペレーティング...'
+    # … は、Windows PowerShell のウィンドウと Windows ターミナルとで描く幅が違い、後ろの列がずれる（1.0.1 で ... にした）
+    Assert-Equal '画面の表に … を使わない' ([string]::Join("`n", [string[]]$x.Lines).Contains([string][char]0x2026)) 'False'
     $table = @(Get-TableLines $x.Lines)
     Assert-Equal '表の見出し' (($table[0] -replace '\s+', ' ').Trim()) '停止 起動 停止時間 種類 ユーザー きっかけ・理由'
     Assert-Equal '表は 120 桁に収まる' ((@($table | ForEach-Object { Get-DisplayWidth $_ }) | Measure-Object -Maximum).Maximum -le 120) 'True'
@@ -923,7 +925,7 @@ try {
     $run = Invoke-Tool 'server' @('-Path', $serverDir)
     $x = Read-Result $run.Dir
     Assert-Equal 'きっかけの名前（評価版の期限切れ・WMI）' ((@($x.Reboots) | ForEach-Object { '{0}/{1}' -f $_.'きっかけ', $_.'プロセス' }) -join ',') '評価版の期限切れ/C:\WINDOWS\system32\wlms\wlms.exe,WMI（Restart-Computer など）/C:\WINDOWS\system32\wbem\wmiprvse.exe'
-    Assert-Equal '画面: 評価版の期限切れはコメントを出す' (Get-TableRow $x.Lines '2026-08-04 22:10') '2026-08-04 22:10 11-11 21:42 98日 23:31:30 シャットダウン NT AUTHORITY\SYSTEM 評価版の期限切れ: この Windows イ…'
+    Assert-Equal '画面: 評価版の期限切れはコメントを出す' (Get-TableRow $x.Lines '2026-08-04 22:10') '2026-08-04 22:10 11-11 21:42 98日 23:31:30 シャットダウン NT AUTHORITY\SYSTEM 評価版の期限切れ: この Windows ...'
 
     Write-Section '年をまたぐ停止と画面の幅'
     $script:computer = 'YEAR01'
@@ -935,7 +937,7 @@ try {
     New-EvtxFile "$yearDir\System.evtx" $year.ToArray()
     $run = Invoke-Tool 'year' @('-Path', $yearDir)
     $x = Read-Result $run.Dir
-    Assert-Equal '年をまたぐ起動も月日と時刻・理由のコードで Windows Update' (Get-TableRow $x.Lines '2025-12-20 18:00') '2025-12-20 18:00 01-05 08:30 15日 14:29:30 シャットダウン NT AUTHORITY\SYSTEM svchost.exe: オペレーティング シ…'
+    Assert-Equal '年をまたぐ起動も月日と時刻・理由のコードで Windows Update' (Get-TableRow $x.Lines '2025-12-20 18:00') '2025-12-20 18:00 01-05 08:30 15日 14:29:30 シャットダウン NT AUTHORITY\SYSTEM svchost.exe: オペレーティング シ...'
     Assert-Equal 'それでも 120 桁に収まる' ((@(Get-TableLines $x.Lines | ForEach-Object { Get-DisplayWidth $_ }) | Measure-Object -Maximum).Maximum -le 120) 'True'
     Assert-Equal '合計の行（シャットダウンの Windows Update）' $run.Log.Contains('シャットダウン 1 回（うち Windows Update 1 回）') 'True'
 
@@ -1254,7 +1256,7 @@ try {
     $clmCode = $LASTEXITCODE
     Assert-Equal '制約付き言語モード: 止まる' ('{0}/{1}/{2}' -f $clmCode, $clm.Contains('制約付き言語モードでは使えません（AppLocker や WDAC でスクリプトの実行が制限されている環境です）'), (Test-Path -LiteralPath "$workRoot\clm")) '1/True/False'
     $help = (@(& $Exe -NoProfile -ExecutionPolicy Bypass -Command ("Get-Help '{0}' -Full | Out-String -Width 300" -f $tool) 2>&1) | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal 'ヘルプの .NOTES' ('{0}/{1}/{2}/{3}' -f $help.Contains('Get-RebootHistory 1.0.0'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('Released under the MIT License.'), $help.Contains('https://github.com/kando19804-oss/workbench/blob/main/LICENSE')) 'True/True/True/True'
+    Assert-Equal 'ヘルプの .NOTES' ('{0}/{1}/{2}/{3}' -f $help.Contains('Get-RebootHistory 1.0.1'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('Released under the MIT License.'), $help.Contains('https://github.com/kando19804-oss/workbench/blob/main/LICENSE')) 'True/True/True/True'
     Assert-Equal 'ヘルプのパラメーター' (@(@('Since', 'Until', 'Path', 'OutputFolder', 'NoSave') | Where-Object { -not $help.Contains("-$_") }) -join ',') ''
 
     Write-Section 'Ctrl+C で中断'

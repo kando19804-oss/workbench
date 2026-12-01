@@ -363,7 +363,7 @@ try {
     Assert-Equal 'files.csv の並び（判定できないもの）' (($order | Where-Object { @('utf8bom-bad.txt', 'utf16-bad.txt', 'unknown.txt', 'nec.txt') -contains $_ }) -join ',') 'nec.txt,unknown.txt,utf16-bad.txt,utf8bom-bad.txt'
     Assert-Equal 'files.csv の並び（同じ文字コードと改行の中はパスの順）' (($order | Where-Object { @('ascii.csv', 'noline.txt', 'empty.txt', 'nul-late.txt', 'mixed.txt', 'cr.txt', 'big.log', '[a]\f[1].txt') -contains $_ }) -join ',') 'cr.txt,ascii.csv,[a]\f[1].txt,big.log,empty.txt,noline.txt,nul-late.txt,mixed.txt'
     $summaryText = $x.Lines -join "`n"
-    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] '文字コード判定・変換 (Convert-TextEncoding 1.0.1)'
+    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] '文字コード判定・変換 (Convert-TextEncoding 1.0.2)'
     Assert-Equal 'summary の対象の行' ([regex]::IsMatch((@($x.Lines) + '' + '')[1], ('^対象: {0}（既定の拡張子）   \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}   {1}$' -f [regex]::Escape($det), [regex]::Escape($env:COMPUTERNAME)))) 'True'
     Assert-Equal '内訳は件数の多い順' ([regex]::IsMatch($summaryText, '■ 文字コードと改行の内訳\n 文字コード\s+改行\s+件数\n UTF-8（BOM なし）\s+LF\s+5\n')) 'True'
     Assert-Equal 'summary の件数の行' ([regex]::IsMatch($summaryText, ('\nファイル {0} 件  所要 \d+\.\d秒\nスキップ 2 件（権限なし）  たどらなかったリンク 1 件\n保存先: ' -f ($detFiles.Count + 2)))) 'True'
@@ -838,6 +838,25 @@ try {
     # 3. 変換できないファイルがあるときは「そろっています」と言わない（上の「そろった後」で確かめている）
     # 4. 長い保存先でも summary.txt と CSV を保存する（上の「260 文字を超えるパス」で確かめている）
     '  （ほかの項目で確かめている）'
+
+    Write-Section '1.0.2: 確認を待つ間の Ctrl+C'
+    # 確認の入力を Ctrl+C でやめると、Read-Host は改行しないため、「中断しました」が確認の行に続いて出ていた。
+    # Read-Host が止められたことを、パイプラインの停止の例外で再現する（catch には捕まらず、finally だけが動く）
+    $askTool = Join-Path $workRoot 'ask-ctrlc\Convert-TextEncoding.ps1'
+    [void][IO.Directory]::CreateDirectory((Split-Path $askTool))
+    $source  = [IO.File]::ReadAllText($repoTool, [Text.Encoding]::UTF8)
+    $patched = $source.Replace("try { `$answer = Read-Host '変換しますか？ [Y] はい  [N] いいえ' } catch { Stop-WithError `$cannotAsk }", 'throw (New-Object Management.Automation.PipelineStoppedException)')
+    Assert-Equal '確認を Ctrl+C にしたコピーを作る' ($patched -ne $source) 'True'
+    [IO.File]::WriteAllText($askTool, $patched, (New-Object Text.UTF8Encoding $true))
+    $askDir   = Join-Path $workRoot 'ask-ctrlc-data'
+    $askBytes = (New-Object Text.UTF8Encoding $false).GetBytes("テスト`r`n")
+    New-TestFile "$askDir\a.txt" $askBytes
+    $askOut = Join-Path $workRoot 'out\ask-ctrlc'
+    $lines = @('' | & $Exe -NoProfile -ExecutionPolicy Bypass -File $askTool -Path $askDir -To UTF8BOM -OutputFolder $askOut 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    $i = [array]::IndexOf([string[]]$lines, '中断しました。結果は保存していません。')
+    Assert-Equal '確認を待つ間の Ctrl+C: 確認の行の後ろで改行してから「中断しました」・保存しない・変換しない' ('{0}/{1}/{2}' -f $(if ($i -gt 0) { $lines[$i - 1] -eq '' } else { "(行がない: $i)" }), ($null -eq (Get-RunDir $askOut)), ((ConvertTo-Hex (Get-Bytes "$askDir\a.txt")) -eq (ConvertTo-Hex $askBytes))) 'True/True/True'
+    Assert-Equal '確認を待つ間の Ctrl+C: 終了コード（README の表のとおり 0）' $code 0
 } finally {
     # 開いたままのファイルを閉じ、アクセス拒否を戻してから消す
     foreach ($h in $holds) { try { $h.Dispose() } catch { } }

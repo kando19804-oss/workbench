@@ -755,7 +755,7 @@ try {
 
     Write-Section '画面と summary.txt'
     $summary = $x.Lines
-    Assert-Equal 'summary.txt の先頭' $summary[0] 'ログオンの履歴 (Get-LogonHistory 1.0.2)'
+    Assert-Equal 'summary.txt の先頭' $summary[0] 'ログオンの履歴 (Get-LogonHistory 1.0.3)'
     Assert-Equal 'summary.txt の最後は保存先' $summary[-1] ('保存先: {0}' -f $run.Dir)
     $table = @(Get-SessionTableLines $summary)
     Assert-Equal 'ログオンの表の見出し' (($table[0] -replace '\s+', ' ').Trim()) 'ログオン ログオフ 時間 ユーザー 種類 接続元 管理者'
@@ -964,7 +964,9 @@ try {
     )
     $run = Invoke-Tool 'width' @('-Path', $widthDir, '-Since', '2026-12-01', '-Until', '2027-04-30')
     $table = @(Get-SessionTableLines (Read-Result $run.Dir).Lines)
-    Assert-Equal '年をまたぐログオフ・100 日を超える時間・長い名前と IPv6 を切る' (($table | Where-Object { $_ -like ' 2026-12-20*' }) -replace '\s+', ' ').Trim() '2026-12-20 09:00 2027-04-01 10:00 102日 1:00:00 CORP\administrator… リモートデスクトップ fe80::1234:56… いいえ'
+    Assert-Equal '年をまたぐログオフ・100 日を超える時間・長い名前と IPv6 を切る' (($table | Where-Object { $_ -like ' 2026-12-20*' }) -replace '\s+', ' ').Trim() '2026-12-20 09:00 2027-04-01 10:00 102日 1:00:00 CORP\administrato... リモートデスクトップ fe80::1234:5... いいえ'
+    # … は、Windows PowerShell のウィンドウと Windows ターミナルとで描く幅が違い、後ろの列がずれる（1.0.3 で ... にした）
+    Assert-Equal '画面の表に … を使わない' ([string]::Join("`n", [string[]]$table).Contains([string][char]0x2026)) 'False'
     Assert-Equal 'それでも 120 桁に収まる' (@($table | ForEach-Object { Get-DisplayWidth $_ }) | Measure-Object -Maximum).Maximum 119
     $row = Get-Row (Read-Result $run.Dir).Sessions { $_.'ログオン ID' -eq '0x10' }
     Assert-Equal 'CSV には切らずに書く' ('{0}|{1}' -f $row.'ユーザー', $row.'接続元 IP アドレス') 'CORP\administrator-longname|fe80::1234:5678:9abc:def0%12'
@@ -1220,7 +1222,7 @@ try {
     $clmCode = $LASTEXITCODE
     Assert-Equal '制約付き言語モード: 止まる' ('{0}/{1}/{2}' -f $clmCode, $clm.Contains('制約付き言語モードでは使えません（AppLocker や WDAC でスクリプトの実行が制限されている環境です）'), (Test-Path -LiteralPath "$workRoot\clm")) '1/True/False'
     $help = (@(& $Exe -NoProfile -ExecutionPolicy Bypass -Command ("Get-Help '{0}' -Full | Out-String -Width 300" -f $tool) 2>&1) | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal 'ヘルプの .NOTES' ('{0}/{1}/{2}/{3}' -f $help.Contains('Get-LogonHistory 1.0.2'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('Released under the MIT License.'), $help.Contains('https://github.com/kando19804-oss/workbench/blob/main/LICENSE')) 'True/True/True/True'
+    Assert-Equal 'ヘルプの .NOTES' ('{0}/{1}/{2}/{3}' -f $help.Contains('Get-LogonHistory 1.0.3'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('Released under the MIT License.'), $help.Contains('https://github.com/kando19804-oss/workbench/blob/main/LICENSE')) 'True/True/True/True'
     Assert-Equal 'ヘルプのパラメーター' (@(@('Since', 'Until', 'User', 'LogonType', 'Path', 'OutputFolder', 'NoSave') | Where-Object { -not $help.Contains("-$_") }) -join ',') ''
 
     Write-Section 'Ctrl+C で中断'

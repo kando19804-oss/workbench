@@ -50,7 +50,7 @@
     \集計 フォルダの下のタスクの一覧だけを保存します。
 
 .NOTES
-    Export-TaskList 1.0.1
+    Export-TaskList 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -80,7 +80,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.0.2'
 $ScreenRows    = 200      # 画面に表示するタスクの件数（保存するときだけ。超えた分はファイルを見てもらう）
 $ProgressMs    = 250      # 進捗表示の間隔（ミリ秒）
 $TaskColumns   = 'フォルダ', 'タスク名', '状態', '実行ユーザー', '実行の条件', '最上位の特権', 'トリガー', '操作', '作業フォルダ',
@@ -349,6 +349,8 @@ function Get-TriggerText($Trigger) {
             $text = if ($user) { 'ログオン時（{0}）' -f (Get-AccountName $user) } else { 'ログオン時（すべてのユーザー）' }
         }
         11 { $text = 'セッションの状態の変更時' }
+        # Windows の内部の状態（WNF）が変わったときに動くトリガー。Windows 標準のタスクにある（XML では WnfStateChangeTrigger）
+        12 { $text = 'カスタム トリガー' }
         default { $text = '種類 {0} のトリガー' -f $Trigger.Type }
     }
     $interval = [string]$Trigger.Repetition.Interval

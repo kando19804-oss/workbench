@@ -77,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File \\fs\scripts\Update-ShortcutTarget.ps1 
 棚卸し（`-From` を指定しないとき）：
 
 ```
-ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.1)
+ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.2)
 対象: C:\Users\yamada\Desktop
 2026-11-14 10:00:00   PC01（管理者: いいえ）
 ショートカット 46 件  共有フォルダを指すもの 15 件  所要 0.3秒
@@ -101,7 +101,7 @@ powershell -ExecutionPolicy Bypass -File \\fs\scripts\Update-ShortcutTarget.ps1 
 置き換えるとき（`-From 192.168.1.10 -To 192.168.2.20`）：
 
 ```
-ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.1)
+ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.2)
 対象: C:\Users\yamada\Desktop
 2026-11-14 10:05:00   PC01（管理者: いいえ）
 置き換え: \\192.168.1.10 → \\192.168.2.20
@@ -247,7 +247,7 @@ Import-Csv .\shortcuts.csv | Where-Object { $_.結果 -eq '置き換えた' } | 
 
 | 終了コード | 意味 |
 | --- | --- |
-| 0 | 調べられた。置き換えたときは、予定したものをすべて置き換えた（確認で `N` を選んだときも 0） |
+| 0 | 調べられた。置き換えたときは、予定したものをすべて置き換えた（確認で `N` を選んだときと、確認を待っている間に Ctrl+C で止めたときも 0。どちらもショートカットは変えていません） |
 | 1 | 引数の誤りなどで止まった。置き換えられなかったショートカット（置き換え先が見つからない・接続できない・置き換えられない・失敗）がある。または、置き換えの途中で Ctrl+C で中断した |
 
 読めなかったフォルダやショートカットがあっても、それだけでは 1 にしません（件数は画面に表示します）。

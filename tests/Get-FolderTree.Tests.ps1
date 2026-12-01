@@ -293,7 +293,7 @@ try {
     Assert-Equal 'items.csv の権限なし' ('{0}/{1}' -f $deniedRow.'状態', $deniedRow.'サイズ(バイト)') '権限なし/'
     Assert-Equal 'items.csv のリンク' (Get-ItemRow $x "$tree\jloop").'状態' 'リンク'
     Assert-Equal '\\?\ が残っていない' ($x.Tree + $x.Summary + (($x.Items + $x.Skipped | ForEach-Object { $_.'パス' }) -join '|')).Contains('\\?\') 'False'
-    Assert-Equal 'summary.txt にヘッダーとツリー' ('{0}/{1}' -f $x.Summary.StartsWith('フォルダツリー出力 (Get-FolderTree 1.0.1)'), $x.Summary.Contains($x.Tree.Split("`n")[1])) 'True/True'
+    Assert-Equal 'summary.txt にヘッダーとツリー' ('{0}/{1}' -f $x.Summary.StartsWith('フォルダツリー出力 (Get-FolderTree 1.0.2)'), $x.Summary.Contains($x.Tree.Split("`n")[1])) 'True/True'
 
     Write-Section '-Files・-Detail・-Hidden'
     $run = Invoke-Tool 'files' @('-Path', $tree, '-Files')
@@ -421,6 +421,66 @@ try {
     Assert-Equal '260 文字を超える -Path: 起点の名前' ('{0}/{1}' -f $run.Code, (Get-ItemRow (Read-Result $run.Dir) $longDir).'名前') ('0/="' + ('M' * 150) + '"')
 
     # 7. 空のフォルダで止まっていた（上の「空のフォルダを起点にする」と -Detail の empty で確かめている）
+
+    Write-Section '1.0.2: 罫線を半角の幅で描く画面（Windows ターミナルなど）'
+    # 本物の画面の判定は、テストでは出力を受け取る（リダイレクトする）ため働かない。判定を「半角の幅で描く画面」に書き換えたコピーで確かめる
+    # （開発中はウィンドウの種類で判定していたが、Windows 11 の新しいビルドの conhost も罫線を半角の幅で描いた。画面に書いて測る形にした）
+    $pseudoTool = Join-Path $workRoot 'pseudo\Get-FolderTree.ps1'
+    [void][IO.Directory]::CreateDirectory((Split-Path $pseudoTool))
+    $source  = [IO.File]::ReadAllText($repoTool, [Text.Encoding]::UTF8)
+    $patched = $source.Replace('function Test-NarrowBoxDrawing {', "function Test-NarrowBoxDrawing {`r`n    return `$true")
+    Assert-Equal '半角の幅で描く画面のコピーを作る' ($patched -ne $source) 'True'
+    [IO.File]::WriteAllText($pseudoTool, $patched, (New-Object Text.UTF8Encoding $true))
+    $pseudoOut = Join-Path $workRoot 'out\pseudo'
+    $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $pseudoTool -Path $gold -OutputFolder $pseudoOut 2>&1) | ForEach-Object { "$_" }) -join "`n")
+    $x = Read-Result (Get-RunDir $pseudoOut)
+    Assert-Equal '半角の幅で描く画面: 画面は半角の幅でそろう形' $log.Contains("$gold├── a│   └── sub│       └── deep├── b├── File1├── file2└── file10") 'True'
+    Assert-Equal '半角の幅で描く画面: tree.txt は今までの形' $x.Tree.TrimEnd("`n") (Join-Tree $gold @('├─a', '│  └─sub', '│      └─deep', '├─b', '├─File1', '├─file2', '└─file10'))
+    Assert-Equal '半角の幅で描く画面: summary.txt も今までの形' ('{0}/{1}' -f $x.Summary.Contains('│      └─deep'), $x.Summary.Contains('── ')) 'True/False'
+    $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $pseudoTool -Path $gold -Depth 1 -NoSave 2>&1) | ForEach-Object { "$_" }) -join "`n")
+    Assert-Equal '半角の幅で描く画面: 下の階層の印' $log.Contains("$gold├── a│   └── …├── b") 'True'
+    $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $pseudoTool -Path $gold -Depth 1 -Ascii -NoSave 2>&1) | ForEach-Object { "$_" }) -join "`n")
+    Assert-Equal '半角の幅で描く画面: -Ascii は ASCII のまま' $log.Contains("$gold+-- a|   \-- ...+-- b+-- File1+-- file2\-- file10") 'True'
+    $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $pseudoTool -Path $many -OutputFolder (Join-Path $workRoot 'out\pseudo-many') 2>&1) | ForEach-Object { "$_" }) -join "`n")
+    Assert-Equal '半角の幅で描く画面: 500 行を超えるとき' ('{0}/{1}' -f [regex]::Matches($log, '── d\d{4}').Count, $log.Contains('（ほか 101 行は tree.txt を参照してください）')) '499/True'
+    # 開発中は環境変数 WT_SESSION で判定していたが、スタート メニューや .cmd のダブルクリックで開いた Windows ターミナルには付かず、
+    # conhost のウィンドウに引き継がれることもあった。出力をリダイレクトしたときは、WT_SESSION があっても今までの形にする
+    $savedWt = $env:WT_SESSION
+    $env:WT_SESSION = '00000000-0000-0000-0000-000000000000'
+    try {
+        $log = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $tool -Path $gold -NoSave 2>&1) | ForEach-Object { "$_" }) -join "`n")
+    } finally {
+        $env:WT_SESSION = $savedWt
+    }
+    Assert-Equal 'WT_SESSION があっても、リダイレクトした出力は今までの形' $log.Contains("$gold├─a│  └─sub") 'True'
+
+    Write-Section '1.0.2: 保存先（260 文字を超える・\\?\ 付き・\\?\Volume{…}）と、7.7 の警告'
+    # 5.1 は 260 文字を超える保存先を作れず、「保存先に書き込めない」の警告で保存しなかった
+    $longOut = "$workRoot\" + ('O' * 120) + '\' + ('P' * 120)
+    $longLog = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $tool -Path $gold -OutputFolder $longOut 2>&1) | ForEach-Object { "$_" }) -join "`n")
+    $longCode = $LASTEXITCODE
+    $longRuns = @(); try { $longRuns = @([IO.Directory]::GetDirectories('\\?\' + $longOut)) } catch { }
+    $longFiles = if ($longRuns.Count -eq 1) { Join-Sorted ([IO.Directory]::GetFiles($longRuns[0]) | ForEach-Object { [IO.Path]::GetFileName($_) }) } else { '(なし)' }
+    Assert-Equal '-OutputFolder が 260 文字を超えても保存する' ('{0}/{1}/{2}' -f $longCode, $longFiles, $longLog.Contains('書き込めない')) '0/items.csv,skipped.csv,summary.txt,tree.txt/False'
+    Assert-Equal '長い保存先の表示に \\?\ を付けない' $longLog.Contains("保存先: $longOut\FolderTree_") 'True'
+    # 7.7 は -NoTypeInformation に「廃止された」と英語の警告を出し、CSV を保存するたびに表示していた
+    Assert-Equal 'CSV を保存しても警告を出さない（7.7 の -NoTypeInformation）' ($longLog -match 'NoTypeInformation|廃止|obsolete') 'False'
+    # 5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、英語の警告で保存しなかった
+    $prefixOut = Join-Path $workRoot 'out\prefix'
+    $prefixLog = ConvertTo-FlatText ((@(& $Exe -NoProfile -ExecutionPolicy Bypass -File $tool -Path $gold -OutputFolder ('\\?\' + $prefixOut) 2>&1) | ForEach-Object { "$_" }) -join "`n")
+    Assert-Equal '\\?\ 付きの -OutputFolder' ('{0}/{1}/{2}' -f $LASTEXITCODE, [bool](Get-RunDir $prefixOut), $prefixLog.Contains("保存先: $prefixOut\FolderTree_")) '0/True/True'
+    # \\?\Volume{…}\ から \\?\ を外して相対パスにし、現在のフォルダの下に保存していた
+    $volume = ''
+    try { $volume = ((& mountvol.exe $workRoot.Substring(0, 3) /L) | Out-String).Trim() } catch { }
+    if ($volume -match '^\\\\\?\\Volume\{[0-9A-Fa-f-]+\}\\$') {
+        $volCwd = Join-Path $workRoot 'vol_cwd'
+        $volOut = Join-Path $workRoot 'out\vol'
+        [void][IO.Directory]::CreateDirectory($volCwd)
+        $run = Invoke-From $volCwd @('-Path', $gold, '-OutputFolder', ($volume + $volOut.Substring(3)))
+        Assert-Equal '\\?\Volume{…} の -OutputFolder' ('{0}/{1}/{2}' -f $run.Code, [bool](Get-RunDir $volOut), @(Get-ChildItem -LiteralPath $volCwd -Force).Count) '0/True/0'
+    } else {
+        Write-Skip '\\?\Volume{…} の -OutputFolder' ('ボリュームの名前を取れないため: {0}' -f $volume)
+    }
 
     Write-Section 'パスの書き方'
     $run = Invoke-Tool 'prefix' @('-Path', ('\\?\' + $gold), '-NoSave')

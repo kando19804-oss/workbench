@@ -397,7 +397,7 @@ try {
     Assert-Equal '読めないショートカットの詳細' ('{0}|{1}|{2}|{3}|{4}' -f $details['z-corrupt.lnk'], $details['zero.lnk'], $details['big.lnk'], $details['long-comment.lnk'], $details['long-wd.lnk']) 'ショートカットの形式ではありません|ショートカットの形式ではありません|1 MB を超えるため、ショートカットとして読んでいません|コメントが 260 文字を超えるため、Windows の部品（WScript.Shell）で正しく読めません|作業フォルダが 260 文字を超えるため、Windows の部品（WScript.Shell）で正しく読めません'
     Assert-Equal '除外とリンクの詳細' ('{0}|{1}|{2}' -f $details['ShortcutTarget_PC01_20260101_000000'], $details['$RECYCLE.BIN'], $details['jloop']) 'このツールの結果のフォルダ|ごみ箱・システムの管理用のフォルダ|ジャンクション'
     $summary = $x.Lines -join "`n"
-    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.1)'
+    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.2)'
     Assert-Equal 'summary の対象と日時の行' ('{0}|{1}' -f (@($x.Lines) + '' + '')[1], [regex]::IsMatch((@($x.Lines) + '' + '' + '')[2], ('^\d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}   {0}（管理者: (はい|いいえ)）$' -f [regex]::Escape($env:COMPUTERNAME)))) "対象: $main|True"
     Assert-Equal '件数の行' ([regex]::IsMatch($summary, '\nショートカット 19 件  共有フォルダを指すもの 18 件  所要 \d+\.\d秒\nスキップ 6 件（権限なし 1・読めないショートカット 5）  たどらなかったリンク 1 件  除外 2 件\n')) 'True'
     Assert-Equal 'サーバーごとの件数（件数の多い順）' ([regex]::IsMatch($summary, '■ サーバーごとの件数\n サーバー\s+件数\n 127\.0\.0\.1\s+16\n 127\.0\.0\.10\s+2\n 127\.0\.0\.1x\s+1\n')) 'True'
@@ -634,6 +634,15 @@ try {
         $patched = New-PatchedTool 'save-result' "Save-Csv (ConvertTo-LongPath (Join-Path `$runDir 'shortcuts.csv'))" "throw 'テストの保存の失敗'; Save-Csv (ConvertTo-LongPath (Join-Path `$runDir 'shortcuts.csv'))"
         $run = Invoke-Tool 'pt-save-result' @('-Path', $pt) -ToolPath $patched
         Assert-Equal '結果を保存できないときは警告' ('{0}/{1}' -f $run.Code, $run.Log.Contains('結果を保存できませんでした: テストの保存の失敗')) '0/True'
+        # 確認の入力を Ctrl+C でやめると、Read-Host は改行しないため、「中断しました」が確認の行に続いて出ていた（1.0.2 で直した）。
+        # Read-Host が止められたことを、パイプラインの停止の例外で再現する（catch には捕まらず、finally だけが動く）
+        Reset-Pt
+        $ptBefore = Get-LinkHashes $pt
+        $patched = New-PatchedTool 'ask-ctrlc' "try { `$answer = Read-Host '置き換えますか？ [Y] はい  [N] いいえ' } catch { Stop-WithError `$cannotAsk }" 'throw (New-Object Management.Automation.PipelineStoppedException)'
+        $run = Invoke-Tool 'pt-ask-ctrlc' @('-Path', $pt, '-From', '127.0.0.1', '-To', 'localhost') -ToolPath $patched
+        $i = [array]::IndexOf([string[]]$run.Lines, '中断しました。結果は保存していません。')
+        Assert-Equal '確認を待つ間の Ctrl+C: 確認の行の後ろで改行してから「中断しました」・保存しない・置き換えない' ('{0}/{1}/{2}' -f $(if ($i -gt 0) { $run.Lines[$i - 1] -eq '' } else { "(行がない: $i)" }), ($null -eq $run.Dir), (Get-ChangedNames $ptBefore (Get-LinkHashes $pt))) 'True/True/'
+        Assert-Equal '確認を待つ間の Ctrl+C: 終了コード（README の表のとおり 0）' $run.Code 0
 
         Write-Section '保存先'
         $blocker = Join-Path $workRoot 'blocker.txt'
@@ -815,7 +824,7 @@ try {
     $clmCode = $LASTEXITCODE
     Assert-Equal '制約付き言語モード: 止まる' ('{0}/{1}/{2}' -f $clmCode, $clm.Contains('制約付き言語モードでは使えません（AppLocker や WDAC でスクリプトの実行が制限されている環境です）'), (Test-Path -LiteralPath "$workRoot\clm")) '1/True/False'
     $help = (@(& $Exe -NoProfile -ExecutionPolicy Bypass -Command ("Get-Help '{0}' -Full | Out-String -Width 300" -f $tool) 2>&1) | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}' -f $help.Contains('ショートカット（.lnk）のリンク先にある共有フォルダのサーバーを'), $help.Contains('Update-ShortcutTarget 1.0.1'), $help.Contains('Copyright (c) 2026 結進舎')) 'True/True/True'
+    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}' -f $help.Contains('ショートカット（.lnk）のリンク先にある共有フォルダのサーバーを'), $help.Contains('Update-ShortcutTarget 1.0.2'), $help.Contains('Copyright (c) 2026 結進舎')) 'True/True/True'
 
     Write-Section '地域設定'
     # 日付と数値の書式が、OS の地域設定によって変わらないこと
