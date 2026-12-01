@@ -23,6 +23,11 @@
 .PARAMETER NoSave
     結果を保存せず、画面表示だけにします。
 
+.PARAMETER Threads
+    フォルダを指定したときに、中のファイルとフォルダを同時にいくつ問い合わせるか。1～64 で指定します。
+    1 つの問い合わせが CPU を 1 個使い切るため、多くするほど速くなりますが、そのぶん CPU を使います。
+    省略すると、論理プロセッサの数の半分（1～8）にします。ファイルを指定したときは使いません。
+
 .PARAMETER _UnknownArgument
     指定しません。どのパラメーターにも当たらない引数（パラメーターの名前の書き間違いなど）を受け取り、
     案内を出して止まるためのものです。
@@ -37,8 +42,13 @@
 
     フォルダの中身も含めて調べます。
 
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\Find-FileLock.ps1 -Path D:\共有\経理 -Threads 1
+
+    業務中のファイルサーバーで、CPU をあまり使わずに調べます（1 件ずつ問い合わせます）。
+
 .NOTES
-    Find-FileLock 1.0.1
+    Find-FileLock 1.1.0
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -56,6 +66,9 @@ param(
 
     [switch]$NoSave,
 
+    [ValidateRange(1, 64)]
+    [int]$Threads,
+
     # どのパラメーターにも当たらない引数を受け取る（案内を出して止めるため。指定しない）
     [Parameter(ValueFromRemainingArguments = $true, DontShow = $true)]
     [string[]]$_UnknownArgument
@@ -70,7 +83,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.1.0'
 $ToolTitle     = 'ファイルロック特定'
 $ScreenRows    = 200       # 画面に表示する行数（欄ごと。保存するときだけ。超えた分はファイルを見てもらう）
 $ProgressMs    = 250       # 進捗表示の間隔（ミリ秒）
@@ -341,6 +354,11 @@ if ($OutputFolder) {
     $outputText = Resolve-StartPath $outputText
 }
 
+# フォルダの中を同時に問い合わせる数。1 つの問い合わせが CPU を 1 個使い切るため、
+# 既定は、サーバーの CPU を半分はほかの仕事（共有フォルダの応答など）に残す数（1～8）にする
+$threadCount = [int][math]::Max(1, [math]::Min(8, [math]::Floor([Environment]::ProcessorCount / 2)))
+if ($PSBoundParameters.ContainsKey('Threads')) { $threadCount = $Threads }
+
 #endregion
 
 #region Windows の API
@@ -348,13 +366,80 @@ if ($OutputFolder) {
 # NtQueryInformationFile の FileProcessIdsUsingFileInformation（47）で、ファイルやフォルダを開いているプロセスの番号を取る。
 # FILE_READ_ATTRIBUTES だけで開くので、共有違反にならず、ファイルの中身も読まない（オンライン専用ファイルもダウンロードされない）。
 # openLink が真のときは FILE_FLAG_OPEN_REPARSE_POINT で、リンクの先ではなくそのものを開く（フォルダの中をたどるとき）。
-# -Path に指定した場所は、リンクなら先を調べる。戻り値は Windows のエラーコードで、0 が成功
+# -Path に指定した場所は、リンクなら先を調べる。戻り値は Windows のエラーコードで、0 が成功。
+# QueryBatch は、フォルダの中のファイルとフォルダを、指定した数のスレッドで同時に問い合わせる。1 つの問い合わせが
+# CPU を 1 個使い切る処理なので、並べた数だけ速くなる。PowerShell の側は、Wait で少しずつ待ちながら進み具合を表示し、
+# Ctrl+C で止まったときは Cancel して、問い合わせ中のスレッドが終わるのを待つ。
+# 名前空間は版ごとに変える（同じ PowerShell で前の版を実行した後でも、型の名前がぶつからないように）
 $nativeSource = @'
 using System;
+using System.Threading;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
-namespace Workbench.FindFileLock {
+namespace Workbench.FindFileLock11 {
+    public sealed class QueryBatch {
+        private readonly string[] paths;
+        private readonly int[] codes;
+        private readonly int[][] ids;
+        private readonly string[] errors;
+        private readonly Thread[] workers;
+        private int next = -1;
+        private int done;
+        private volatile bool canceled;
+
+        public QueryBatch(string[] paths, int threads) {
+            this.paths = paths;
+            codes  = new int[paths.Length];
+            ids    = new int[paths.Length][];
+            errors = new string[paths.Length];
+            int count = Math.Max(1, Math.Min(threads, paths.Length));
+            workers = new Thread[count];
+            for (int i = 0; i < count; i++) {
+                workers[i] = new Thread(Work);
+                workers[i].IsBackground = true;   // 止め損ねても、PowerShell の終わりを止めない
+            }
+        }
+
+        public int Count { get { return paths.Length; } }
+        public int Done { get { return Interlocked.CompareExchange(ref done, 0, 0); } }
+        public int[] Codes { get { return codes; } }
+        public int[][] Ids { get { return ids; } }
+        public string[] Errors { get { return errors; } }
+
+        public void Start() { foreach (Thread worker in workers) { worker.Start(); } }
+
+        public void Cancel() { canceled = true; }
+
+        // すべてのスレッドが終わったら true。終わっていなければ、指定の時間だけ待って false
+        public bool Wait(int milliseconds) {
+            DateTime limit = DateTime.UtcNow.AddMilliseconds(milliseconds);
+            foreach (Thread worker in workers) {
+                if (!worker.IsAlive) { continue; }
+                int remaining = (int)Math.Max(0, (limit - DateTime.UtcNow).TotalMilliseconds);
+                if (!worker.Join(remaining)) { return false; }
+            }
+            return true;
+        }
+
+        private void Work() {
+            while (!canceled) {
+                int i = Interlocked.Increment(ref next);
+                if (i >= paths.Length) { return; }
+                try {
+                    int[] found;
+                    codes[i] = Native.Query(paths[i], true, out found);
+                    ids[i] = found;
+                } catch (Exception ex) {
+                    codes[i] = -1;
+                    ids[i] = new int[0];
+                    errors[i] = ex.Message;
+                }
+                Interlocked.Increment(ref done);
+            }
+        }
+    }
+
     public static class Native {
         [StructLayout(LayoutKind.Sequential)]
         private struct IoStatusBlock { public IntPtr Status; public UIntPtr Information; }
@@ -404,7 +489,7 @@ namespace Workbench.FindFileLock {
 '@
 
 # 同じ PowerShell でもう一度実行したときは、読み込み済みの型を使う（同じ名前の型は読み込み直せない）
-if (-not ('Workbench.FindFileLock.Native' -as [type])) {
+if (-not ('Workbench.FindFileLock11.QueryBatch' -as [type])) {
     try {
         # 5.1 の Add-Type は、コンパイラーの警告もエラーとして扱う
         Add-Type -TypeDefinition $nativeSource -IgnoreWarnings -WarningAction SilentlyContinue -ErrorAction Stop
@@ -427,6 +512,10 @@ $openChecks = New-Object 'System.Collections.Generic.Dictionary[string,object]' 
 $smbNote    = $null
 $sw         = [Diagnostics.Stopwatch]::StartNew()
 $nextShow   = 0L
+$queryPaths  = New-Object 'System.Collections.Generic.List[string]'   # フォルダの中で問い合わせるもの（\\?\ 付きのパス）
+$queryIsFile = New-Object 'System.Collections.Generic.List[bool]'
+$events      = New-Object 'System.Collections.Generic.List[object]'   # 問い合わせの番号と、たどる間に分かったスキップ（起きた順）
+$queryBatch  = $null
 $dirType    = [IO.DirectoryInfo]
 $rpFlag     = [IO.FileAttributes]::ReparsePoint
 $hsFlag     = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System
@@ -452,33 +541,40 @@ function Get-LinkName($Entry) {
     return $null
 }
 
-# 1 つのファイルやフォルダを使っているプロセスを問い合わせる。問い合わせに使ったハンドルが数に入るので、このツール自身は除く
+# 1 つのファイルやフォルダを使っているプロセスを問い合わせる（-Path に指定した場所だけ。フォルダの中は QueryBatch でまとめて問い合わせる）
 function Find-UsingProcess([string]$LongPath, [bool]$IsFile, [bool]$OpenLink) {
-    $display = ConvertTo-DisplayPath $LongPath
     $ids  = $null
     $code = 0
     try {
-        $code = [Workbench.FindFileLock.Native]::Query($LongPath, $OpenLink, [ref]$ids)
+        $code = [Workbench.FindFileLock11.Native]::Query($LongPath, $OpenLink, [ref]$ids)
     } catch {
-        Add-Skip 'その他のエラー' $display (Get-ErrorText (Get-InnerException $_.Exception))
+        Add-Skip 'その他のエラー' (ConvertTo-DisplayPath $LongPath) (Get-ErrorText (Get-InnerException $_.Exception))
         return
     }
+    Add-QueryResult $LongPath $IsFile $code $ids
+}
+
+# 問い合わせの結果を受け取る。問い合わせに使ったハンドルが数に入るので、このツール自身は除く
+function Add-QueryResult([string]$LongPath, [bool]$IsFile, [int]$ResultCode, [int[]]$FoundIds) {
+    $display = ConvertTo-DisplayPath $LongPath
     # 調べている間に消えたもの（ERROR_FILE_NOT_FOUND、ERROR_PATH_NOT_FOUND）は、もう使われていないので数えない
-    if ($code -eq 2 -or $code -eq 3) { return }
+    if ($ResultCode -eq 2 -or $ResultCode -eq 3) { return }
     # ERROR_SHARING_VIOLATION。プロセスは分からないが使われているので、開けるかの確認に回す
-    if ($code -eq 32 -and $IsFile) { $sharedFiles.Add($display); return }
-    if ($code -ne 0) {
-        $detail = Get-ErrorText (New-Object ComponentModel.Win32Exception ([int]$code))
-        Add-Skip $(if ($code -eq 5) { '権限なし' } else { 'その他のエラー' }) $display $detail
+    if ($ResultCode -eq 32 -and $IsFile) { $sharedFiles.Add($display); return }
+    if ($ResultCode -ne 0) {
+        $detail = Get-ErrorText (New-Object ComponentModel.Win32Exception ([int]$ResultCode))
+        Add-Skip $(if ($ResultCode -eq 5) { '権限なし' } else { 'その他のエラー' }) $display $detail
         return
     }
-    foreach ($usingId in $ids) {
+    foreach ($usingId in $FoundIds) {
         if ($usingId -eq $PID) { continue }
         $hits.Add([pscustomobject]@{ File = $display; ProcessId = [int]$usingId; IsFile = $IsFile })
     }
 }
 
-# フォルダの中をすべて問い合わせる。再帰呼び出しは深い階層でスタックが尽きるため、自前のスタックでたどる
+# フォルダの中をたどって、問い合わせるファイルとフォルダを集める（問い合わせは、集め終わってから QueryBatch で並べて行う）。
+# skipped.csv の並びを 1.0 と同じ（たどった順）にするため、問い合わせ（番号）と、たどる間に分かったスキップを、
+# 起きた順に $events に積み、問い合わせの後に順に受け取る。再帰呼び出しは深い階層でスタックが尽きるため、自前のスタックでたどる
 function Search-Folder([string]$RootLong) {
     $stack = New-Object 'System.Collections.Generic.Stack[object]'
     $stack.Push((New-Object IO.DirectoryInfo $RootLong))
@@ -490,30 +586,69 @@ function Search-Folder([string]$RootLong) {
             $ex = Get-InnerException $_.Exception
             if ($ex -is [IO.DirectoryNotFoundException] -or $ex -is [IO.FileNotFoundException]) { continue }
             if ($ex -is [UnauthorizedAccessException]) {
-                Add-Skip '権限なし' (ConvertTo-DisplayPath $dir.FullName) 'アクセスが拒否されました'
+                $events.Add([object[]]@('skip', '権限なし', (ConvertTo-DisplayPath $dir.FullName), 'アクセスが拒否されました'))
             } else {
-                Add-Skip 'その他のエラー' (ConvertTo-DisplayPath $dir.FullName) (Get-ErrorText $ex)
+                $events.Add([object[]]@('skip', 'その他のエラー', (ConvertTo-DisplayPath $dir.FullName), (Get-ErrorText $ex)))
             }
             continue
         }
         foreach ($entry in $entries) {
             if ($sw.ElapsedMilliseconds -ge $script:nextShow) {
-                Write-Progress -Activity $ToolTitle -Status (Format-Invariant '調べています: ファイル {0:N0} 件 / フォルダ {1:N0} 件' $script:fileCount $script:dirCount) -CurrentOperation (ConvertTo-DisplayPath $entry.FullName)
+                Write-Progress -Activity $ToolTitle -Status (Format-Invariant '数えています: ファイル {0:N0} 件 / フォルダ {1:N0} 件' $script:fileCount $script:dirCount) -CurrentOperation (ConvertTo-DisplayPath $entry.FullName)
                 $script:nextShow = $sw.ElapsedMilliseconds + $ProgressMs
             }
             $linkName = $null
             if (($entry.Attributes -band $rpFlag) -eq $rpFlag) { $linkName = Get-LinkName $entry }
             if ($linkName) {
                 $script:linkCount++
-                $skipped.Add([object[]]@('たどらなかったリンク', (ConvertTo-DisplayPath $entry.FullName), $linkName))
+                $events.Add([object[]]@('link', 'たどらなかったリンク', (ConvertTo-DisplayPath $entry.FullName), $linkName))
             } elseif ($entry -is $dirType) {
                 $script:dirCount++
-                Find-UsingProcess $entry.FullName $false $true
+                $events.Add($queryPaths.Count)
+                $queryPaths.Add($entry.FullName)
+                $queryIsFile.Add($false)
                 $stack.Push($entry)
             } else {
                 $script:fileCount++
-                Find-UsingProcess $entry.FullName $true $true
+                $events.Add($queryPaths.Count)
+                $queryPaths.Add($entry.FullName)
+                $queryIsFile.Add($true)
             }
+        }
+    }
+}
+
+# 集めたファイルとフォルダを、$threadCount の数ずつ同時に問い合わせる。.NET のメソッドを呼んでいる間は Ctrl+C を受け付けないため、
+# 0.1 秒ずつ待ちながら進み具合を表示する。Ctrl+C で止まったときは、finally で Cancel して、問い合わせ中のスレッドが終わるのを待つ
+function Invoke-QueryBatch {
+    $script:queryBatch = [Workbench.FindFileLock11.QueryBatch]::new([string[]]$queryPaths.ToArray(), $threadCount)
+    $script:queryBatch.Start()
+    $total = $script:queryBatch.Count
+    $batchWatch = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $script:queryBatch.Wait(100)) {
+        if ($sw.ElapsedMilliseconds -lt $script:nextShow) { continue }
+        $doneCount = $script:queryBatch.Done
+        # 残りの時間は、ここまでの速さから見積もる（はじめの数秒は、ぶれが大きいので出さない）
+        $remaining = -1
+        if ($doneCount -gt 0 -and $batchWatch.Elapsed.TotalSeconds -ge 3) { $remaining = [int][math]::Ceiling(($total - $doneCount) * $batchWatch.Elapsed.TotalSeconds / $doneCount) }
+        Write-Progress -Activity $ToolTitle -Status (Format-Invariant '問い合わせています: {0:N0} / {1:N0} 件（同時に {2} 件ずつ）' $doneCount $total $threadCount) -PercentComplete ([int][math]::Floor(100.0 * $doneCount / [math]::Max(1, $total))) -SecondsRemaining $remaining
+        $script:nextShow = $sw.ElapsedMilliseconds + $ProgressMs
+    }
+    # 起きた順に受け取る（問い合わせの結果と、たどる間に分かったスキップ）
+    $codes  = $script:queryBatch.Codes
+    $found  = $script:queryBatch.Ids
+    $errors = $script:queryBatch.Errors
+    foreach ($item in $events) {
+        if ($item -is [int]) {
+            if ($null -ne $errors[$item]) {
+                Add-Skip 'その他のエラー' (ConvertTo-DisplayPath $queryPaths[$item]) (Get-ErrorText (New-Object Exception $errors[$item]))
+            } else {
+                Add-QueryResult $queryPaths[$item] $queryIsFile[$item] $codes[$item] $found[$item]
+            }
+        } elseif ($item[0] -eq 'link') {
+            $skipped.Add([object[]]@($item[1], $item[2], $item[3]))
+        } else {
+            Add-Skip $item[1] $item[2] $item[3]
         }
     }
 }
@@ -584,6 +719,7 @@ try {
         $dirCount = 1L
         Find-UsingProcess $targetLong $false $false
         Search-Folder $targetLong
+        Invoke-QueryBatch
     } else {
         $fileCount = 1L
         Find-UsingProcess $targetLong $true $false
@@ -797,7 +933,7 @@ try {
     $header = New-Object 'System.Collections.Generic.List[string]'
     $header.Add((Format-Invariant '{0} (Find-FileLock {1})' $ToolTitle $ScriptVersion))
     $header.Add(('対象: {0}' -f $targetFull))
-    if ($targetIsDir) { $header.Add((Format-Invariant '調べた数: ファイル {0:N0} 件  フォルダ {1:N0} 件' $fileCount $dirCount)) }
+    if ($targetIsDir) { $header.Add((Format-Invariant '調べた数: ファイル {0:N0} 件  フォルダ {1:N0} 件   同時に問い合わせた数: {2}' $fileCount $dirCount $threadCount)) }
     $header.Add((Format-Invariant '{0}   {1:yyyy-MM-dd HH:mm:ss}   管理者: {2}' $machineName $startTime $(if ($isAdmin) { 'はい' } else { 'いいえ' })))
 
     $elapsed = Format-Duration $sw.Elapsed
@@ -908,6 +1044,12 @@ try {
     $unexpected = $true
     throw
 } finally {
+    # Ctrl+C で止まったときは、同時に問い合わせているスレッドを止めて、終わるのを待つ（同じ PowerShell の中から実行したときに、
+    # 終わった後も裏で CPU を使い続けないように）。1 つの問い合わせは 0.1 秒もかからない
+    if ($queryBatch) {
+        $queryBatch.Cancel()
+        [void]$queryBatch.Wait(5000)
+    }
     Write-Progress -Activity $ToolTitle -Completed
     if (-not $finished) {
         # 消すのは、このツールが作った保存先のフォルダだけ
