@@ -56,7 +56,7 @@
     ダブルクリック用の起動ファイルと、設定ファイルのひな形を作ります。
 
 .NOTES
-    Backup-Folder 1.0.2
+    Backup-Folder 1.1.0
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -91,12 +91,16 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.2'
+$ScriptVersion = '1.1.0'
 $Invariant     = [Globalization.CultureInfo]::InvariantCulture
 $Utf8Bom       = New-Object Text.UTF8Encoding $true
 $RobocopyExe   = Join-Path ([Environment]::SystemDirectory) 'Robocopy.exe'
 $Fat32Limit    = 4GB   # FAT32 に置けるのは 4 GB 未満のファイルだけ
 $TimeTolerance = 2     # 更新日時の違いを同じとみなす秒数（robocopy の /FFT と同じ）
+# robocopy の記録を一度に読む大きさ（記録の全体をメモリに読み込まないため）。85,000 バイトを超える文字列は .NET の
+# 大きなオブジェクト用の領域に置かれ、なかなか片付けられないため、それより小さくする（4 MB にすると 20 万件で 120 MB 多く使った）
+$ChunkBytes    = 64KB
+$ProgressMs    = 500   # 進み具合の表示を変える間隔（ミリ秒。表示を変えるのにも時間がかかるため、1 件ごとには変えない）
 # コピーしないファイル（Windows が作るサムネイルの記録とフォルダの設定、Office が編集中に作る一時ファイル）
 $ExcludeFiles  = 'Thumbs.db', 'desktop.ini', '~$*'
 
@@ -323,21 +327,129 @@ function Get-NetworkHint([string]$FullPath) {
     return $hint
 }
 
-# robocopy の記録（UTF-16）を読む。ReadAllText は壊れた文字（対になっていないサロゲート）を置き換えてしまい、
-# ファイル名が一致しなくなるため、バイト列をそのまま文字に移す
-function Read-UnicodeText([string]$FilePath) {
-    $bytes = [IO.File]::ReadAllBytes($FilePath)
-    $start = if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { 2 } else { 0 }
-    $chars = New-Object char[] ([int][math]::Floor(($bytes.Length - $start) / 2))
-    [Buffer]::BlockCopy($bytes, $start, $chars, 0, $chars.Length * 2)
-    return New-Object string (, $chars)
+# robocopy の記録（UTF-16）を、少しずつ読むための状態を作る。ファイルが多いと記録は数百 MB になるため、全体をメモリに
+# 読み込まない。Files・Sizes・Times・Folders・EmptyFolders は、Read-PlanChunk が読んだ部分の中身を入れる
+function Open-UnicodeReader([string]$FilePath) {
+    return @{
+        Stream       = [IO.FileStream]::new($FilePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        Bytes        = New-Object byte[] $ChunkBytes
+        Chars        = New-Object char[] ($ChunkBytes / 2)
+        Count        = 0       # Chars に読んだ文字の数
+        Pending      = 0       # 文字にならずに次に回したバイトの数（0 か 1）
+        First        = $true   # 先頭の BOM をまだ確かめていない
+        Carry        = ''      # 改行で終わっていない、読みかけの行
+        Done         = $false
+        Files        = New-Object 'System.Collections.Generic.List[string]'
+        Sizes        = New-Object 'System.Collections.Generic.List[long]'
+        Times        = New-Object 'System.Collections.Generic.List[object]'
+        Folders      = New-Object 'System.Collections.Generic.List[string]'
+        EmptyFolders = New-Object 'System.Collections.Generic.List[bool]'
+    }
 }
 
-# ファイルがコピー先で使う容量。クラスタ（割り当ての単位）の大きさに切り上げる。
-# exFAT の USB メモリはクラスタが大きく、小さなファイルが多いと、ファイルの合計よりかなり多くの容量を使うため
-function Get-AllocatedSize([long]$Bytes) {
-    if ($clusterSize -le 0 -or $Bytes -le 0) { return $Bytes }
-    return [long][math]::Ceiling($Bytes / [double]$clusterSize) * $clusterSize
+# 記録の続きを Chars に読み、読んだ文字の数を Count に入れる。読み終わっていたら $false を返す。
+# ReadAllText などで読むと、壊れた文字（対になっていないサロゲート）が置き換わり、ファイル名が一致しなくなるため、
+# バイト列をそのまま文字に移す
+function Read-UnicodeChunk($Reader) {
+    $read = $Reader.Stream.Read($Reader.Bytes, $Reader.Pending, $Reader.Bytes.Length - $Reader.Pending)
+    if ($read -le 0) {
+        $Reader.Count = 0
+        return $false
+    }
+    $total = $Reader.Pending + $read
+    $start = 0
+    if ($Reader.First) {
+        $Reader.First = $false
+        if ($total -ge 2 -and $Reader.Bytes[0] -eq 0xFF -and $Reader.Bytes[1] -eq 0xFE) { $start = 2 }
+    }
+    $count = [int][math]::Floor(($total - $start) / 2)
+    [Buffer]::BlockCopy($Reader.Bytes, $start, $Reader.Chars, 0, $count * 2)
+    # 奇数のバイトを読んだときは、文字の途中の 1 バイトを次に回す
+    $Reader.Pending = $total - $start - $count * 2
+    if ($Reader.Pending -gt 0) { $Reader.Bytes[0] = $Reader.Bytes[$total - 1] }
+    $Reader.Count = $count
+    return $true
+}
+
+# 一覧だけのモード（/L）の記録の続きを読み、ファイルとフォルダの行を Files などに入れる。読み終わっていたら $false を返す。
+# 行の形: フォルダは「タブ 件数 タブ パス\」、ファイルは「タブ (種類) タブ タブ サイズ 空白 更新日時 タブ パス」。
+# エラーの説明など、ほかの形の行は飛ばす。1 行ごとに関数を呼ぶと遅いため、読んだ部分の行をまとめて処理する
+function Read-PlanChunk($Reader) {
+    $Reader.Files.Clear()
+    $Reader.Sizes.Clear()
+    $Reader.Times.Clear()
+    $Reader.Folders.Clear()
+    $Reader.EmptyFolders.Clear()
+    if ($Reader.Done) { return $false }
+    if (Read-UnicodeChunk $Reader) {
+        $parts = ($Reader.Carry + [string]::new($Reader.Chars, 0, $Reader.Count)) -split '\r?\n'
+        # 最後の部分は、改行で終わっていない（続きを読んでからつなげる）
+        $Reader.Carry = $parts[$parts.Count - 1]
+        $lastIndex = $parts.Count - 2
+    } else {
+        # 記録の最後の行（改行で終わっていない行）
+        $parts = @($Reader.Carry)
+        $Reader.Carry = ''
+        $Reader.Done = $true
+        $lastIndex = 0
+    }
+    for ($i = 0; $i -le $lastIndex; $i++) {
+        $cols = $parts[$i].Split("`t")
+        if ($cols.Count -lt 3) { continue }
+        $itemPath = $cols[$cols.Count - 1]
+        if (-not $itemPath.StartsWith($srcPrefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($itemPath.EndsWith('\', [StringComparison]::Ordinal)) {
+            $Reader.Folders.Add($itemPath)
+            $Reader.EmptyFolders.Add($cols[$cols.Count - 2].Trim() -eq '0')
+            continue
+        }
+        $sizeCol  = $cols[$cols.Count - 2].Trim()
+        $gap      = $sizeCol.IndexOf(' ')
+        $sizeText = if ($gap -gt 0) { $sizeCol.Substring(0, $gap) } else { $sizeCol }
+        $size     = 0L
+        if (-not [long]::TryParse($sizeText, [ref]$size)) { continue }
+        $timeUtc = $null
+        $parsed  = [datetime]::MinValue
+        if ($gap -gt 0 -and [datetime]::TryParseExact($sizeCol.Substring($gap + 1).Trim(), 'yyyy/MM/dd HH:mm:ss', $Invariant,
+                [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal', [ref]$parsed)) {
+            $timeUtc = $parsed
+        }
+        $Reader.Files.Add($itemPath)
+        $Reader.Sizes.Add($size)
+        $Reader.Times.Add($timeUtc)
+    }
+    return $true
+}
+
+# robocopy の記録の最後の部分（エラーの説明を表示するため）
+function Read-UnicodeTail([string]$FilePath) {
+    $reader = Open-UnicodeReader $FilePath
+    try {
+        $start = $reader.Stream.Length - 64KB
+        if ($start -gt 0) {
+            # 文字の切れ目（偶数のバイト）から読む。先頭の BOM は読まない
+            $reader.Stream.Position = $start - ($start % 2)
+            $reader.First = $false
+        }
+        $text = ''
+        while (Read-UnicodeChunk $reader) { $text += [string]::new($reader.Chars, 0, $reader.Count) }
+        return $text
+    } finally {
+        $reader.Stream.Dispose()
+    }
+}
+
+# robocopy の記録（UTF-16）を、ほかの出力とそろえて BOM 付き UTF-8 で保存する。少しずつ読んで書く
+function Copy-UnicodeLog([string]$FromPath, [string]$ToPath) {
+    $reader = Open-UnicodeReader $FromPath
+    $writer = $null
+    try {
+        $writer = [IO.StreamWriter]::new([IO.FileStream]::new($ToPath, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read), $Utf8Bom)
+        while (Read-UnicodeChunk $reader) { $writer.Write($reader.Chars, 0, $reader.Count) }
+    } finally {
+        if ($writer) { $writer.Dispose() }
+        $reader.Stream.Dispose()
+    }
 }
 
 # サイズが同じで、更新日時の違いが 2 秒以内なら、同じファイルとみなす（更新日時が分からないときは、サイズだけで判定する）
@@ -561,6 +673,11 @@ if ($dstPrefix -eq $srcPrefix) { Stop-WithError ('コピー元とコピー先が
 if ($dstPrefix.StartsWith($srcPrefix, [StringComparison]::OrdinalIgnoreCase)) {
     Stop-WithError ('コピー先がコピー元の中にあります。コピーを繰り返すたびに、コピー先の中身もコピーされてしまいます。' + "`r`n" + ('コピー元: {0}' -f $srcPath) + "`r`n" + ('コピー先: {0}' -f $dstPath))
 }
+# 逆に、コピー元がコピー先の中にあると、コピー元のファイルを上書きすることがある（D:\work\経理 を D:\work にコピーすると、
+# コピー元の 経理\経理\a.txt が、コピー元そのものの 経理\a.txt に写される）
+if ($srcPrefix.StartsWith($dstPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    Stop-WithError ('コピー元がコピー先の中にあります。コピー元のファイルを上書きしてしまうことがあるため、コピーしません。' + "`r`n" + ('コピー元: {0}' -f $srcPath) + "`r`n" + ('コピー先: {0}' -f $dstPath))
+}
 
 if (-not (Test-Path -LiteralPath $RobocopyExe)) { Stop-WithError ('robocopy が見つかりません: {0}' -f $RobocopyExe) }
 
@@ -577,6 +694,12 @@ $exitCode    = 0
 $copyStarted = $false
 $completed   = $false
 $hideAttributes = 0
+$activity    = 'フォルダのバックアップ'   # 進み具合の表示の見出し
+$reader      = $null   # 記録を読んでいる途中（中断したときに閉じるため）
+$csvWriter   = $null   # files.csv を書いている途中（中断したときに閉じるため）
+$listSavedText    = '一覧だけを保存しました。コピーはしていません'
+$listFailedText   = '一覧を保存できませんでした。コピーはしていません'
+$listSavedPending = $false   # 一覧だけのときに、保存できたことを、保存が終わってから画面に出す
 try {
     #region コピーするファイルを調べる
 
@@ -589,97 +712,100 @@ try {
     # 下の階層にある同じ名前のフォルダを巻き込まないよう、フルパスで指定する
     $commonArgs += @('/XD', ($srcPrefix + '$RECYCLE.BIN'), ($srcPrefix + 'System Volume Information'))
     $commonArgs += @('/NP', '/FP')
-    $plan    = New-Object 'System.Collections.Generic.List[object]'
-    $skipped = New-Object 'System.Collections.Generic.List[object]'
-    $newDirs = 0
+    $skipped   = New-Object 'System.Collections.Generic.List[object]'
+    # ファイルの一覧はメモリに持たない（ファイルが多いと何 GB にもなるため）。コピーした後は記録を読み直して確かめるので、
+    # コピーする前にしか分からない「新規か上書きか」だけを、記録の中の順に 1 件 1 バイトで覚えておく（1 なら上書き）
+    $overwrite = New-Object 'System.Collections.Generic.List[byte]'
+    $planCount = 0
+    $planBytes = 0L
+    $needBytes = 0L
+    $overCount = 0
+    $bigCount  = 0
+    $newDirs   = 0
     # \\?\ 付きのパスを 1 件ずつ関数で作ると遅いため、先頭の部分を先に作っておく
     $srcLong = ConvertTo-LongPath $srcPrefix
     $dstLong = ConvertTo-LongPath $dstPrefix
-    try {
-        Write-Progress -Activity 'フォルダのバックアップ' -Status 'コピーするファイルを調べています'
-        $null = & $RobocopyExe @commonArgs /L /NC /BYTES /TS /NJH /NJS /R:0 /W:0 "/UNILOG:$planLog" 2>&1
-        $listExit = $LASTEXITCODE
-        if ($listExit -ge 16) {
-            $detail = ''
-            if (Test-Path -LiteralPath $planLog) { $detail = (((Read-UnicodeText $planLog) -split '\r?\n') | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ' }
-            Stop-WithError ('robocopy でコピー元を調べられませんでした（終了コード {0}）: {1}' -f $listExit, $detail)
-        }
 
-        # 行の形: フォルダは「タブ 件数 タブ パス\」、ファイルは「タブ (種類) タブ タブ サイズ 空白 更新日時 タブ パス」。
-        # エラーの説明など、ほかの形の行は飛ばす
-        foreach ($line in ((Read-UnicodeText $planLog) -split '\r?\n')) {
-            $cols = $line.Split("`t")
-            if ($cols.Count -lt 3) { continue }
-            $itemPath = $cols[$cols.Count - 1]
-            if (-not $itemPath.StartsWith($srcPrefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
-            $relative = $itemPath.Substring($srcPrefix.Length)
-            if ($itemPath.EndsWith('\')) {
-                # 読めないフォルダは「ファイル 0 件のフォルダ」として記録されるだけで、エラーの行は出ない。
-                # 件数 0 のフォルダは開けるか試し、読めなければ、飛ばした場所として残す
-                if ($cols[$cols.Count - 2].Trim() -eq '0') {
-                    try {
-                        [void][IO.Directory]::EnumerateFileSystemEntries($srcLong + $relative).GetEnumerator().MoveNext()
-                    } catch {
-                        $ex     = Get-InnerException $_.Exception
-                        $reason = if ($ex -is [UnauthorizedAccessException]) { '権限なし' } else { 'その他のエラー' }
-                        $skipped.Add([pscustomobject]@{ '理由' = $reason; 'パス' = $itemPath.TrimEnd('\'); '詳細' = (Get-ErrorText $ex) })
-                        continue
-                    }
-                }
-                if (-not [IO.Directory]::Exists($dstLong + $relative)) { $newDirs++ }
-                continue
-            }
-            $sizeCol  = $cols[$cols.Count - 2].Trim()
-            $gap      = $sizeCol.IndexOf(' ')
-            $sizeText = if ($gap -gt 0) { $sizeCol.Substring(0, $gap) } else { $sizeCol }
-            $size     = 0L
-            if (-not [long]::TryParse($sizeText, [ref]$size)) { continue }
-            $timeUtc = $null
-            $parsed  = [datetime]::MinValue
-            if ($gap -gt 0 -and [datetime]::TryParseExact($sizeCol.Substring($gap + 1).Trim(), 'yyyy/MM/dd HH:mm:ss', $Invariant,
-                    [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal', [ref]$parsed)) {
-                $timeUtc = $parsed
-            }
-            $dstInfo = [IO.FileInfo]::new($dstLong + $relative)
-            $exists  = $dstInfo.Exists
-            $plan.Add([pscustomobject]@{
-                Kind     = if ($exists) { '上書き' } else { '新規' }
-                Path     = $itemPath
-                Relative = $relative
-                Size     = $size
-                OldSize  = if ($exists) { $dstInfo.Length } else { 0L }
-                TimeUtc  = $timeUtc
-                Result   = ''
-            })
-        }
-    } finally {
-        Write-Progress -Activity 'フォルダのバックアップ' -Completed
-    }
-    # 終了コードの 8 は、読めなかったフォルダかファイルがあったことを示す
-    $listErrors = ($listExit -band 8) -ne 0
-
+    # 空きの計算に使うため、コピー先のドライブの形式とクラスタ（割り当ての単位）の大きさを先に調べておく
     $space   = Get-DriveSpace $dstPath
     $isFat32 = $space -and $space.Format -match '^FAT(32)?$'
     $clusterSize = 0L
     if ($dstPath -match '^[A-Za-z]:') {
         try { $clusterSize = [long]@(Get-CimInstance Win32_Volume -Filter ("DriveLetter='{0}'" -f $dstPath.Substring(0, 2)) -ErrorAction Stop)[0].BlockSize } catch { }
     }
-    $planBytes = 0L
-    $needBytes = 0L
-    $overCount = 0
-    $bigCount  = 0
-    foreach ($item in $plan) {
-        $planBytes += $item.Size
-        if ($item.Kind -eq '上書き') { $overCount++ }
-        if ($item.Size -ge $Fat32Limit) {
-            $bigCount++
-            if ($isFat32) { continue }   # FAT32 にはコピーできないので、空きの計算に入れない
+
+    try {
+        Write-Progress -Activity $activity -Status 'コピーするファイルを調べています'
+        $null = & $RobocopyExe @commonArgs /L /NC /BYTES /TS /NJH /NJS /R:0 /W:0 "/UNILOG:$planLog" 2>&1
+        $listExit = $LASTEXITCODE
+        if ($listExit -ge 16) {
+            $detail = ''
+            if (Test-Path -LiteralPath $planLog) { $detail = (((Read-UnicodeTail $planLog) -split '\r?\n') | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' ' }
+            Stop-WithError ('robocopy でコピー元を調べられませんでした（終了コード {0}）: {1}' -f $listExit, $detail)
         }
-        # 上書きするファイルは、元の大きさとの差だけ空きが要る
-        $newSize = Get-AllocatedSize $item.Size
-        $oldSize = Get-AllocatedSize $item.OldSize
-        if ($newSize -gt $oldSize) { $needBytes += $newSize - $oldSize }
+
+        $reader    = Open-UnicodeReader $planLog
+        $logLength = [math]::Max(1L, $reader.Stream.Length)
+        $progress  = [Diagnostics.Stopwatch]::StartNew()
+        while (Read-PlanChunk $reader) {
+            $folders = $reader.Folders
+            $empty   = $reader.EmptyFolders
+            for ($i = 0; $i -lt $folders.Count; $i++) {
+                $relative = $folders[$i].Substring($srcPrefix.Length)
+                # 読めないフォルダは「ファイル 0 件のフォルダ」として記録されるだけで、エラーの行は出ない。
+                # 件数 0 のフォルダは開けるか試し、読めなければ、飛ばした場所として残す
+                if ($empty[$i]) {
+                    try {
+                        [void][IO.Directory]::EnumerateFileSystemEntries($srcLong + $relative).GetEnumerator().MoveNext()
+                    } catch {
+                        $ex     = Get-InnerException $_.Exception
+                        $reason = if ($ex -is [UnauthorizedAccessException]) { '権限なし' } else { 'その他のエラー' }
+                        $skipped.Add([pscustomobject]@{ '理由' = $reason; 'パス' = $folders[$i].TrimEnd('\'); '詳細' = (Get-ErrorText $ex) })
+                        continue
+                    }
+                }
+                if (-not [IO.Directory]::Exists($dstLong + $relative)) { $newDirs++ }
+            }
+
+            $files = $reader.Files
+            $sizes = $reader.Sizes
+            for ($i = 0; $i -lt $files.Count; $i++) {
+                if ($progress.ElapsedMilliseconds -ge $ProgressMs) {
+                    Write-Progress -Activity $activity -Status (Format-Invariant 'コピーするファイルを調べています（{0:N0} 件）' $planCount) -PercentComplete ([int](100 * $reader.Stream.Position / $logLength))
+                    $progress.Restart()
+                }
+                $size    = $sizes[$i]
+                $oldSize = 0L
+                $dstInfo = [IO.FileInfo]::new($dstLong + $files[$i].Substring($srcPrefix.Length))
+                if ($dstInfo.Exists) {
+                    $oldSize = $dstInfo.Length
+                    $overwrite.Add(1)
+                    $overCount++
+                } else {
+                    $overwrite.Add(0)
+                }
+                $planCount++
+                $planBytes += $size
+                if ($size -ge $Fat32Limit) {
+                    $bigCount++
+                    if ($isFat32) { continue }   # FAT32 にはコピーできないので、空きの計算に入れない
+                }
+                # 上書きするファイルは、元の大きさとの差だけ空きが要る。コピー先で使う容量は、クラスタの大きさに切り上げる
+                # （exFAT の USB メモリはクラスタが大きく、小さなファイルが多いと、ファイルの合計よりかなり多くの容量を使うため）。
+                # 何十万件も回るため、関数にせずにここで計算する
+                if ($clusterSize -gt 0) {
+                    $size    = [long][math]::Ceiling($size / [double]$clusterSize) * $clusterSize
+                    $oldSize = [long][math]::Ceiling($oldSize / [double]$clusterSize) * $clusterSize
+                }
+                if ($size -gt $oldSize) { $needBytes += $size - $oldSize }
+            }
+        }
+    } finally {
+        if ($reader) { $reader.Stream.Dispose() }
+        Write-Progress -Activity $activity -Completed
     }
+    # 終了コードの 8 は、読めなかったフォルダかファイルがあったことを示す
+    $listErrors = ($listExit -band 8) -ne 0
 
     #endregion
 
@@ -694,9 +820,9 @@ try {
     if ($configPath) { Write-Line ('設定ファイル: {0}' -f $configPath) }
     Write-Line ''
 
-    $hasWork = $plan.Count -gt 0 -or $newDirs -gt 0
-    if ($plan.Count -gt 0) {
-        Write-Line (Format-Invariant 'コピーするファイル {0:N0} 件（{1}）  新規 {2:N0} 件・上書き {3:N0} 件' $plan.Count (Format-Size $planBytes) ($plan.Count - $overCount) $overCount)
+    $hasWork = $planCount -gt 0 -or $newDirs -gt 0
+    if ($planCount -gt 0) {
+        Write-Line (Format-Invariant 'コピーするファイル {0:N0} 件（{1}）  新規 {2:N0} 件・上書き {3:N0} 件' $planCount (Format-Size $planBytes) ($planCount - $overCount) $overCount)
     } elseif ($newDirs -gt 0) {
         Write-Line (Format-Invariant 'コピーするファイルはありません。新しく作るフォルダ {0:N0} 個' $newDirs)
     } else {
@@ -800,28 +926,100 @@ try {
         $elapsed   = $sw.Elapsed
         $resultLog = $copyLog
         Clear-FolderAttribute (ConvertTo-LongPath $dstPath) $hideAttributes
+    }
 
-        # robocopy の表示に頼らず、コピー先のファイルのサイズと更新日時を見て、1 件ずつ確かめる。
-        # バックアップの途中でコピー元が更新されたときは、計画を立てた時点ではなく、今のコピー元と比べる
-        $copied = 0
-        foreach ($item in $plan) {
-            $ok = $false
-            try {
-                $info = [IO.FileInfo]::new($dstLong + $item.Relative)
-                if ($info.Exists) {
-                    $ok = Test-SameFile $info $item.Size $item.TimeUtc
-                    if (-not $ok) {
-                        # robocopy は、コピー元を調べた時点の更新日時をコピー先に付ける。そのため、途中で更新されたファイルは
-                        # 「今の内容で、調べた時点の更新日時」になる。今のコピー元と、どちらの更新日時で比べてもよいことにする
-                        $now = [IO.FileInfo]::new($srcLong + $item.Relative)
-                        if ($now.Exists) { $ok = (Test-SameFile $info $now.Length $now.LastWriteTimeUtc) -or (Test-SameFile $info $now.Length $item.TimeUtc) }
-                    }
-                }
-            } catch { }
-            if ($ok) { $item.Result = 'コピーした'; $copied++ } else { $item.Result = '失敗' }
+    #endregion
+
+    #region コピーしたファイルの確認と files.csv の保存
+
+    # ファイルの一覧をメモリに持たないため、コピーする予定のファイルの記録を読み直しながら、1 件ずつ確かめて files.csv に書く。
+    # files.csv を書けなくなっても、確かめるのは最後まで続ける（結果の行と終了コードのため）。保存できなかったことは、最後に知らせる
+    $csvError = $null
+    if ($runDir) {
+        try {
+            $csvWriter = [IO.StreamWriter]::new((ConvertTo-LongPath (Join-Path $runDir 'files.csv')), $false, $Utf8Bom)
+            $csvWriter.WriteLine('"種類","結果","ファイル","サイズ(MB)","サイズ(バイト)","最終更新日時"')
+        } catch {
+            $csvError = Get-InnerException $_.Exception
+            if ($csvWriter) { try { $csvWriter.Dispose() } catch { } }
+            $csvWriter = $null
         }
-        $failed = $plan.Count - $copied
+    }
+    $copied  = 0
+    $checked = 0
+    if ($planCount -gt 0 -and ($doCopy -or $csvWriter)) {
+        $status = if ($doCopy) { 'コピーしたファイルを確かめています（{0:N0} / {1:N0} 件）' } else { '一覧を保存しています（{0:N0} / {1:N0} 件）' }
+        try {
+            Write-Progress -Activity $activity -Status (Format-Invariant $status 0 $planCount) -PercentComplete 0
+            $reader   = Open-UnicodeReader $planLog
+            $progress = [Diagnostics.Stopwatch]::StartNew()
+            while (($doCopy -or $csvWriter) -and (Read-PlanChunk $reader)) {
+                $files = $reader.Files
+                $sizes = $reader.Sizes
+                $times = $reader.Times
+                for ($i = 0; $i -lt $files.Count; $i++) {
+                    if ($progress.ElapsedMilliseconds -ge $ProgressMs) {
+                        Write-Progress -Activity $activity -Status (Format-Invariant $status $checked $planCount) -PercentComplete ([int](100 * $checked / $planCount))
+                        $progress.Restart()
+                    }
+                    $itemPath = $files[$i]
+                    $size     = $sizes[$i]
+                    $timeUtc  = $times[$i]
+                    $result   = '一覧のみ'
+                    if ($doCopy) {
+                        # robocopy の表示に頼らず、コピー先のファイルのサイズと更新日時を見て、1 件ずつ確かめる。
+                        # 何十万件も回るため、調べた時点と同じかどうかは、関数を呼ばずにここで確かめる
+                        $ok = $false
+                        try {
+                            $relative = $itemPath.Substring($srcPrefix.Length)
+                            $info = [IO.FileInfo]::new($dstLong + $relative)
+                            if ($info.Exists) {
+                                $ok = $info.Length -eq $size -and ($null -eq $timeUtc -or [math]::Abs(($info.LastWriteTimeUtc - $timeUtc).TotalSeconds) -le $TimeTolerance)
+                                if (-not $ok) {
+                                    # バックアップの途中でコピー元が更新されたときは、調べた時点ではなく、今のコピー元と比べる。
+                                    # robocopy は、コピー元を調べた時点の更新日時をコピー先に付ける。そのため、途中で更新されたファイルは
+                                    # 「今の内容で、調べた時点の更新日時」になる。今のコピー元と、どちらの更新日時で比べてもよいことにする
+                                    $now = [IO.FileInfo]::new($srcLong + $relative)
+                                    if ($now.Exists) { $ok = (Test-SameFile $info $now.Length $now.LastWriteTimeUtc) -or (Test-SameFile $info $now.Length $timeUtc) }
+                                }
+                            }
+                        } catch { }
+                        if ($ok) { $result = 'コピーした'; $copied++ } else { $result = '失敗' }
+                    }
+                    if ($csvWriter) {
+                        # 「新規」か「上書き」かは、コピーする前に覚えておいた印で決める（コピーした後は、どのファイルもコピー先にあるため）
+                        $kind     = if ($overwrite[$checked] -eq 1) { '上書き' } else { '新規' }
+                        $timeText = if ($null -ne $timeUtc) { $timeUtc.ToLocalTime().ToString('yyyy/MM/dd HH:mm:ss', $Invariant) } else { '' }
+                        try {
+                            $csvWriter.WriteLine('"' + $kind + '","' + $result + '","' + $itemPath.Replace('"', '""') + '","' +
+                                ($size / 1MB).ToString('N2', $Invariant) + '","' + $size.ToString('N0', $Invariant) + '","' + $timeText + '"')
+                        } catch {
+                            $csvError = Get-InnerException $_.Exception
+                            try { $csvWriter.Dispose() } catch { }
+                            $csvWriter = $null
+                        }
+                    }
+                    $checked++
+                }
+            }
+        } finally {
+            if ($reader) { $reader.Stream.Dispose() }
+            Write-Progress -Activity $activity -Completed
+        }
+    }
+    # files.csv を閉じる（書きためた分は、閉じるときに書き出される）。書き出せたかどうかを、結果の行を出す前に確かめる
+    if ($csvWriter) {
+        $writer    = $csvWriter
+        $csvWriter = $null
+        try { $writer.Dispose() } catch { if (-not $csvError) { $csvError = Get-InnerException $_.Exception } }
+    }
 
+    #endregion
+
+    #region 結果
+
+    if ($doCopy) {
+        $failed = $planCount - $copied
         Write-Host ''
         Write-Line ''
         if ($copyExit -ge 16) {
@@ -840,11 +1038,19 @@ try {
             Write-Line (Format-Invariant '結果: 正常に終わりました  コピー {0:N0} 件  失敗 0 件  所要 {1}' $copied (Format-Duration $elapsed))
         }
     } else {
-        foreach ($item in $plan) { $item.Result = '一覧のみ' }
+        # 一覧だけのときは、一覧を残すことが目的なので、保存できなかったときは終了コードを 1 にする（タスクスケジューラなどで気づけるように）。
+        # 保存できたことを知らせる行は、summary.txt に入れておき、画面にはすべて保存できてから出す（summary.txt などの保存で失敗することもあるため）
         if ($ListOnly -and $hasWork) {
-            Write-Line ''
-            Write-Line '一覧だけを保存しました。コピーはしていません'
+            if ($runDir -and -not $csvError) {
+                $lines.Add('')
+                $lines.Add($listSavedText)
+                $listSavedPending = $true
+            } else {
+                Write-Line ''
+                Write-Line $listFailedText
+            }
         }
+        if ($ListOnly -and -not ($runDir -and -not $csvError)) { $exitCode = 1 }
         # コピーするものがない日も、読めなかったフォルダがあることを終了コードで分かるようにする（-ListOnly のときは 0）
         if (-not $ListOnly -and ($skipped.Count -gt 0 -or $listErrors)) { $exitCode = 1 }
     }
@@ -855,24 +1061,27 @@ try {
 
     if ($runDir) {
         try {
+            # files.csv を書けなかったときは、結果を保存しない
+            if ($csvError) { throw $csvError }
             [IO.File]::WriteAllLines((ConvertTo-LongPath (Join-Path $runDir 'summary.txt')), [string[]]$lines, $Utf8Bom)
-            $rows = @(
-                foreach ($item in $plan) {
-                    $timeText = if ($item.TimeUtc) { $item.TimeUtc.ToLocalTime().ToString('yyyy/MM/dd HH:mm:ss', $Invariant) } else { '' }
-                    [pscustomobject]@{ '種類' = $item.Kind; '結果' = $item.Result; 'ファイル' = $item.Path; 'サイズ(MB)' = ($item.Size / 1MB).ToString('N2', $Invariant); 'サイズ(バイト)' = $item.Size.ToString('N0', $Invariant); '最終更新日時' = $timeText }
-                }
-            )
-            Save-Csv $rows @('種類', '結果', 'ファイル', 'サイズ(MB)', 'サイズ(バイト)', '最終更新日時') (ConvertTo-LongPath (Join-Path $runDir 'files.csv'))
             Save-Csv $skipped @('理由', 'パス', '詳細') (ConvertTo-LongPath (Join-Path $runDir 'skipped.csv'))
-            # robocopy の記録は UTF-16 なので、ほかの出力とそろえて BOM 付き UTF-8 にする
             if (Test-Path -LiteralPath $resultLog) {
-                [IO.File]::WriteAllText((ConvertTo-LongPath (Join-Path $runDir 'robocopy.log')), (Read-UnicodeText $resultLog), $Utf8Bom)
+                Copy-UnicodeLog $resultLog (ConvertTo-LongPath (Join-Path $runDir 'robocopy.log'))
+            }
+            if ($listSavedPending) {
+                Write-Host ''
+                Write-Host $listSavedText
             }
             Write-Host ''
             Write-Host ('保存先: {0}' -f $runDir)
         } catch {
+            if ($listSavedPending) {
+                Write-Host ''
+                Write-Host $listFailedText
+            }
             Write-Warning ('結果を保存できませんでした: {0}' -f (Get-ErrorText (Get-InnerException $_.Exception)))
             try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { }
+            if ($ListOnly) { $exitCode = 1 }
         }
     } elseif ($saveWarning) {
         Write-Host ''
@@ -883,6 +1092,9 @@ try {
 
     $completed = $true
 } finally {
+    # 途中で止まったときは、開いたままの記録と files.csv を閉じてから消す（開いたままだと消せない）
+    if ($reader) { try { $reader.Stream.Dispose() } catch { } }
+    if ($csvWriter) { try { $csvWriter.Dispose() } catch { } }
     Clear-FolderAttribute (ConvertTo-LongPath $dstPath) $hideAttributes
     foreach ($tempLog in $planLog, $copyLog) {
         if (Test-Path -LiteralPath $tempLog) { try { Remove-Item -LiteralPath $tempLog -Force } catch { } }
@@ -890,7 +1102,12 @@ try {
     if ($copyStarted -and -not $completed) {
         # 中断したときは、結果を残さない（このツールが作った保存先のフォルダだけを消す）
         if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
-        Write-Host '中断しました。コピーし終わったファイルは、コピー先に残っています。もう一度実行すると、残りのファイルだけをコピーします。' -ForegroundColor Yellow
+        if ($doCopy) {
+            Write-Host '中断しました。コピーし終わったファイルは、コピー先に残っています。もう一度実行すると、残りのファイルだけをコピーします。' -ForegroundColor Yellow
+        } else {
+            # 一覧だけのとき（-ListOnly）や、コピーするものがなかったときは、コピーしていない
+            Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow
+        }
     }
 }
 
