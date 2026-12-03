@@ -673,6 +673,11 @@ if ($dstPrefix -eq $srcPrefix) { Stop-WithError ('コピー元とコピー先が
 if ($dstPrefix.StartsWith($srcPrefix, [StringComparison]::OrdinalIgnoreCase)) {
     Stop-WithError ('コピー先がコピー元の中にあります。コピーを繰り返すたびに、コピー先の中身もコピーされてしまいます。' + "`r`n" + ('コピー元: {0}' -f $srcPath) + "`r`n" + ('コピー先: {0}' -f $dstPath))
 }
+# 逆に、コピー元がコピー先の中にあると、コピー元のファイルを上書きすることがある（D:\work\経理 を D:\work にコピーすると、
+# コピー元の 経理\経理\a.txt が、コピー元そのものの 経理\a.txt に写される）
+if ($srcPrefix.StartsWith($dstPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    Stop-WithError ('コピー元がコピー先の中にあります。コピー元のファイルを上書きしてしまうことがあるため、コピーしません。' + "`r`n" + ('コピー元: {0}' -f $srcPath) + "`r`n" + ('コピー先: {0}' -f $dstPath))
+}
 
 if (-not (Test-Path -LiteralPath $RobocopyExe)) { Stop-WithError ('robocopy が見つかりません: {0}' -f $RobocopyExe) }
 
@@ -692,6 +697,9 @@ $hideAttributes = 0
 $activity    = 'フォルダのバックアップ'   # 進み具合の表示の見出し
 $reader      = $null   # 記録を読んでいる途中（中断したときに閉じるため）
 $csvWriter   = $null   # files.csv を書いている途中（中断したときに閉じるため）
+$listSavedText    = '一覧だけを保存しました。コピーはしていません'
+$listFailedText   = '一覧を保存できませんでした。コピーはしていません'
+$listSavedPending = $false   # 一覧だけのときに、保存できたことを、保存が終わってから画面に出す
 try {
     #region コピーするファイルを調べる
 
@@ -999,6 +1007,12 @@ try {
             Write-Progress -Activity $activity -Completed
         }
     }
+    # files.csv を閉じる（書きためた分は、閉じるときに書き出される）。書き出せたかどうかを、結果の行を出す前に確かめる
+    if ($csvWriter) {
+        $writer    = $csvWriter
+        $csvWriter = $null
+        try { $writer.Dispose() } catch { if (-not $csvError) { $csvError = Get-InnerException $_.Exception } }
+    }
 
     #endregion
 
@@ -1024,10 +1038,19 @@ try {
             Write-Line (Format-Invariant '結果: 正常に終わりました  コピー {0:N0} 件  失敗 0 件  所要 {1}' $copied (Format-Duration $elapsed))
         }
     } else {
+        # 一覧だけのときは、一覧を残すことが目的なので、保存できなかったときは終了コードを 1 にする（タスクスケジューラなどで気づけるように）。
+        # 保存できたことを知らせる行は、summary.txt に入れておき、画面にはすべて保存できてから出す（summary.txt などの保存で失敗することもあるため）
         if ($ListOnly -and $hasWork) {
-            Write-Line ''
-            Write-Line '一覧だけを保存しました。コピーはしていません'
+            if ($runDir -and -not $csvError) {
+                $lines.Add('')
+                $lines.Add($listSavedText)
+                $listSavedPending = $true
+            } else {
+                Write-Line ''
+                Write-Line $listFailedText
+            }
         }
+        if ($ListOnly -and -not ($runDir -and -not $csvError)) { $exitCode = 1 }
         # コピーするものがない日も、読めなかったフォルダがあることを終了コードで分かるようにする（-ListOnly のときは 0）
         if (-not $ListOnly -and ($skipped.Count -gt 0 -or $listErrors)) { $exitCode = 1 }
     }
@@ -1038,23 +1061,27 @@ try {
 
     if ($runDir) {
         try {
-            # files.csv を閉じる（書きためた分は、閉じるときに書き出される）。書けなかったときは、結果を保存しない
-            if ($csvWriter) {
-                $writer    = $csvWriter
-                $csvWriter = $null
-                $writer.Dispose()
-            }
+            # files.csv を書けなかったときは、結果を保存しない
             if ($csvError) { throw $csvError }
             [IO.File]::WriteAllLines((ConvertTo-LongPath (Join-Path $runDir 'summary.txt')), [string[]]$lines, $Utf8Bom)
             Save-Csv $skipped @('理由', 'パス', '詳細') (ConvertTo-LongPath (Join-Path $runDir 'skipped.csv'))
             if (Test-Path -LiteralPath $resultLog) {
                 Copy-UnicodeLog $resultLog (ConvertTo-LongPath (Join-Path $runDir 'robocopy.log'))
             }
+            if ($listSavedPending) {
+                Write-Host ''
+                Write-Host $listSavedText
+            }
             Write-Host ''
             Write-Host ('保存先: {0}' -f $runDir)
         } catch {
+            if ($listSavedPending) {
+                Write-Host ''
+                Write-Host $listFailedText
+            }
             Write-Warning ('結果を保存できませんでした: {0}' -f (Get-ErrorText (Get-InnerException $_.Exception)))
             try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { }
+            if ($ListOnly) { $exitCode = 1 }
         }
     } elseif ($saveWarning) {
         Write-Host ''
@@ -1075,7 +1102,12 @@ try {
     if ($copyStarted -and -not $completed) {
         # 中断したときは、結果を残さない（このツールが作った保存先のフォルダだけを消す）
         if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
-        Write-Host '中断しました。コピーし終わったファイルは、コピー先に残っています。もう一度実行すると、残りのファイルだけをコピーします。' -ForegroundColor Yellow
+        if ($doCopy) {
+            Write-Host '中断しました。コピーし終わったファイルは、コピー先に残っています。もう一度実行すると、残りのファイルだけをコピーします。' -ForegroundColor Yellow
+        } else {
+            # 一覧だけのとき（-ListOnly）や、コピーするものがなかったときは、コピーしていない
+            Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow
+        }
     }
 }
 
