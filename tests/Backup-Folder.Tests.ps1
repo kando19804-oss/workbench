@@ -13,6 +13,10 @@
     結果の既定の保存先はスクリプトのフォルダなので、リポジトリに結果を作らないよう、一時フォルダにコピーした
     スクリプトを動かします。また、ツールが一時的な記録を残さないかを確かめるため、TEMP と TMP をダミー環境の中に向けます。
 
+    本物の環境では起きない条件（保存の途中の失敗、一覧の保存中の中断など）は、ツールを 1 か所書き換えたコピーで確かめます。
+    ファイルが多いときのメモリは、本物のファイルを作らずに、用意した 30 万件の記録を写す偽の robocopy で確かめます。
+    記録を少しずつ読む処理は、ツールから関数を切り出し、一度に読む大きさを変えて確かめます。
+
     通常は tests\Invoke-Tests.ps1 から呼び出します。終了コードは失敗した件数です。
 
 .PARAMETER Exe
@@ -87,10 +91,38 @@ function Invoke-Raw([string[]]$ToolArgs, [string]$InputText = '', [string]$ToolP
 }
 
 # 結果の保存先を out\<Label> にして動かし、作られた結果のフォルダを Dir に入れる
-function Invoke-Tool([string]$Label, [string[]]$ToolArgs, [string]$InputText = '') {
+function Invoke-Tool([string]$Label, [string[]]$ToolArgs, [string]$InputText = '', [string]$ToolPath = $tool) {
     $out = Join-Path $workRoot "out\$Label"
-    $run = Invoke-Raw -ToolArgs ($ToolArgs + @('-OutputFolder', $out)) -InputText $InputText
+    $run = Invoke-Raw -ToolArgs ($ToolArgs + @('-OutputFolder', $out)) -InputText $InputText -ToolPath $ToolPath
     [pscustomobject]@{ Code = $run.Code; Log = $run.Log; Dir = (Get-RunDir $out) }
+}
+
+# 本物の環境では起きない条件（保存の途中の失敗、中断など）を確かめるため、ツールを書き換えたコピーを作る。
+# Pairs は「元の文字, 書き換えた文字」の並び。ツールを直して書き換える場所が変わったときに気づけるよう、ちょうど 1 か所でなければ止める
+function New-PatchedTool([string]$Name, [string[]]$Pairs) {
+    $text = [IO.File]::ReadAllText($repoTool)
+    for ($i = 0; $i -lt $Pairs.Count; $i += 2) {
+        $count = [regex]::Matches($text, [regex]::Escape($Pairs[$i])).Count
+        if ($count -ne 1) { throw ('書き換える場所が {0} か所あります: {1}' -f $count, $Pairs[$i]) }
+        $text = $text.Replace($Pairs[$i], $Pairs[$i + 1])
+    }
+    $file = Join-Path $workRoot "patched\$Name\Backup-Folder.ps1"
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $file))
+    [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $true))
+    $file
+}
+
+# 補助のスクリプトを動かし、出力の「名前=値」の行をハッシュテーブルにする
+function Invoke-Helper([string]$ScriptPath, [hashtable]$Arguments) {
+    $result = @{}
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath)
+    foreach ($key in $Arguments.Keys) { $argList += @("-$key", [string]$Arguments[$key]) }
+    & $Exe @argList 2>&1 | ForEach-Object {
+        $line = "$_"
+        $eq = $line.IndexOf('=')
+        if ($eq -gt 0) { $result[$line.Substring(0, $eq)] = $line.Substring($eq + 1) } else { $result['OTHER'] += $line + ' ' }
+    }
+    $result
 }
 
 # 設定ファイルの相対パスの基準を確かめるため、指定したフォルダから起動する
@@ -306,7 +338,7 @@ try {
     Assert-Equal '最終更新日時の列' (@($x.Files | Where-Object { $_.'ファイル' -eq "$src\a.txt" }) | ForEach-Object { $_.'最終更新日時' }) '2025/01/02 03:04:05'
     Assert-Equal 'skipped.csv は見出しだけ' ('{0}/{1}' -f (Get-FirstLine $run.Dir 'skipped.csv'), (Get-LineCount $run.Dir 'skipped.csv')) '"理由","パス","詳細"/1'
     $sumLines = @($x.Summary -split '\r?\n')
-    Assert-Equal 'summary の 1 行目' $sumLines[0] 'フォルダのバックアップ (Backup-Folder 1.0.2)'
+    Assert-Equal 'summary の 1 行目' $sumLines[0] 'フォルダのバックアップ (Backup-Folder 1.1.0)'
     Assert-Equal 'summary のコピー元' $sumLines[1] "コピー元: $src"
     Assert-Equal 'summary のコピー先（形式と空き）' ("$($sumLines[2])" -match ('^' + [regex]::Escape("コピー先: $dst（") + '\w+・空き [\d.]+ [KMGTP]?B）$')) 'True'
     Assert-Equal 'summary の日時と管理者' ("$($sumLines[3])" -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}   \S+（管理者: (はい|いいえ)）$') 'True'
@@ -862,8 +894,278 @@ try {
     $run = Invoke-ViaCmd ('{0} -ConfigFile "{1}\" -ListOnly' -f $cmdBase, "$workRoot\cfg")
     Assert-Equal '-ConfigFile "…\"' ('{0}/{1}' -f $run.Code, $run.Log.Contains('-ConfigFile の値に引用符（"）が残っています')) '1/True'
 
+    Write-Section '1.1.0: コピー元がコピー先の中（コピー元を上書きしない）'
+    # 1.0.2 は止めず、コピー元の中にある同じ名前のフォルダの nest\inner\inner\a.txt を、コピー元そのものの nest\inner\a.txt に上書きしていた
+    $nest = Join-Path $workRoot 'nest'
+    New-TestFile "$nest\inner\a.txt" 7
+    New-TestFile "$nest\inner\inner\a.txt" 17
+    $insideText = 'コピー元がコピー先の中にあります。コピー元のファイルを上書きしてしまうことがあるため、コピーしません。'
+    $run = Invoke-Tool 'nest-force' @("$nest\inner", $nest, '-Force')
+    Assert-Equal '-Force でも止まり、コピー元を上書きしない' ('{0}/{1}/{2}/{3}' -f $run.Code, $run.Log.Contains($insideText), ($null -eq $run.Dir), [IO.FileInfo]::new("$nest\inner\a.txt").Length) '1/True/True/7'
+    $run = Invoke-Tool 'nest-deep' @("$nest\inner\inner", $nest.ToUpperInvariant(), '-ListOnly')
+    Assert-Equal '2 階層下・大文字と小文字の違い・-ListOnly' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains($insideText), ($null -eq $run.Dir)) '1/True/True'
+    New-TestFile "$workRoot\pre-fix\f.txt" 1
+    $run = Invoke-Tool 'nest-prefix' @("$workRoot\pre-fix", "$workRoot\pre", '-ListOnly')
+    Assert-Equal '名前の前の部分が同じだけなら止めない（pre-fix → pre）' ('{0}/{1}' -f $run.Code, $run.Log.Contains('コピー元がコピー先の中')) '0/False'
+
+    Write-Section '1.1.0: -ListOnly で一覧を保存できないとき（終了コード 1）'
+    $ls    = Join-Path $workRoot 'ls'
+    $lsDst = Join-Path $workRoot 'ls-dst'
+    New-TestFile "$ls\a.txt" 3
+    New-TestFile "$ls\b.txt" 4
+    $savedText  = '一覧だけを保存しました。コピーはしていません'
+    $failedText = '一覧を保存できませんでした。コピーはしていません'
+    $failNote   = '結果を保存できませんでした: 書き込みの失敗（テスト）'
+    # 1.0.2 は、保存先を作れなくても「一覧だけを保存しました」と表示し、終了コード 0 だった。-ListOnly は一覧を残すのが目的なので 1 にする
+    $run = Invoke-Raw @($ls, $lsDst, '-ListOnly', '-OutputFolder', "$workRoot\afile\out")
+    Assert-Equal '保存先を作れない' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains($failedText), $run.Log.Contains($savedText)) '1/True/False'
+    # ディスクがいっぱいになったときなどを、書き換えたコピーで再現する（files.csv の 2 行目、robocopy.log）
+    $failCases = @(
+        @('files.csv の途中', (New-PatchedTool 'csv-fail' @('$csvWriter.WriteLine(''"'' + $kind', 'if ($checked -ge 1) { throw [IO.IOException]::new(''書き込みの失敗（テスト）'') }; $csvWriter.WriteLine(''"'' + $kind'))),
+        @('robocopy.log', (New-PatchedTool 'log-fail' @('Copy-UnicodeLog $resultLog', 'throw [IO.IOException]::new(''書き込みの失敗（テスト）''); Copy-UnicodeLog $resultLog')))
+    )
+    for ($i = 0; $i -lt $failCases.Count; $i++) {
+        $run = Invoke-Tool "lsfail-list$i" @($ls, $lsDst, '-ListOnly') -ToolPath $failCases[$i][1]
+        # 終了コード / 保存できなかった行 / 保存できた行 / 警告 / 保存先を残さない
+        Assert-Equal ('-ListOnly: {0}を書けない' -f $failCases[$i][0]) ('{0}/{1}/{2}/{3}/{4}' -f $run.Code, $run.Log.Contains($failedText), $run.Log.Contains($savedText), $run.Log.Contains($failNote), ($null -eq $run.Dir)) '1/True/False/True/True'
+        # コピーしたときは、コピーの結果で終了コードを決める（結果を保存できなくても 0）
+        $run = Invoke-Tool "lsfail-copy$i" @($ls, "$lsDst$i", '-Force') -ToolPath $failCases[$i][1]
+        Assert-Equal ('コピー: {0}を書けない' -f $failCases[$i][0]) ('{0}/{1}/{2}/{3}/{4}' -f $run.Code, $run.Log.Contains('結果: 正常に終わりました  コピー 2 件'), $run.Log.Contains($failNote), ($null -eq $run.Dir), (Get-CopyMismatch $ls "$lsDst$i" @('a.txt', 'b.txt'))) '0/True/True/True/'
+    }
+    # コピーするものがないときは一覧の行を出さないが、保存できなければ 1
+    $run = Invoke-Raw @($ls, "${lsDst}0", '-ListOnly', '-OutputFolder', "$workRoot\afile\out")
+    Assert-Equal 'コピーするものがなく、保存先を作れない' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains('コピーするファイルはありません（すべてコピー済みです）'), $run.Log.Contains($failedText)) '1/True/False'
+    $run = Invoke-Tool 'ls-ok' @($ls, $lsDst, '-ListOnly')
+    Assert-Equal '保存できたときは、保存先の前に一覧の行' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains($savedText + '保存先: '), (Get-SummaryLine (Read-Result $run.Dir).Summary '一覧')) "0/True/$savedText"
+
+    Write-Section '1.1.0: 一覧の保存中・確認中の中断（Ctrl+C）'
+    # Ctrl+C と同じ「パイプラインの停止」を、files.csv に 1 件書いた直後に起こす。1.0.2 は -ListOnly のときも「コピーし終わったファイルは…」と表示した
+    $stopTool = New-PatchedTool 'stop-after-first' @('                    $checked++', '                    $checked++; if ($checked -eq 1) { throw (New-Object Management.Automation.PipelineStoppedException) }')
+    $run = Invoke-Tool 'stop-list' @($ls, $lsDst, '-ListOnly') -ToolPath $stopTool
+    Assert-Equal '-ListOnly: 結果は保存していない' ('{0}/{1}/{2}' -f $run.Log.Contains('中断しました。結果は保存していません。'), $run.Log.Contains('コピーし終わったファイル'), ($null -eq $run.Dir)) 'True/False/True'
+    $run = Invoke-Tool 'stop-copy' @($ls, "${lsDst}-stop", '-Force') -ToolPath $stopTool
+    Assert-Equal 'コピーした後の確認中: コピーし終わったファイルは残る' ('{0}/{1}/{2}' -f $run.Log.Contains('中断しました。コピーし終わったファイルは、コピー先に残っています。'), ($null -eq $run.Dir), (Get-CopyMismatch $ls "${lsDst}-stop" @('a.txt', 'b.txt'))) 'True/True/'
+    Assert-Equal '中断しても一時的な記録を残さない' (Get-TempLogCount) 0
+
+    Write-Section '1.1.0: 記録を少しずつ読む（読む区切りが文字や改行の途中に当たる）'
+    # ツールから記録を読む関数を切り出し、一度に読む大きさを 4～80 バイトに変えて、まとめて読んだときと同じになることを確かめる。
+    # サロゲートペアの途中、CR と LF の間、奇数のバイト、最後の行（改行で終わらない）で区切られる
+    $chunkScript = Join-Path $workRoot 'chunk-check.ps1'
+    [IO.File]::WriteAllText($chunkScript, @'
+param([string]$Tool, [string]$Work)
+$ErrorActionPreference = 'Stop'
+$parseErrors = $null
+$ast   = [Management.Automation.Language.Parser]::ParseFile($Tool, [ref]$null, [ref]$parseErrors)
+$names = @('Open-UnicodeReader', 'Read-UnicodeChunk', 'Read-PlanChunk', 'Copy-UnicodeLog', 'Read-UnicodeTail')
+$defs  = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $names -contains $node.Name }, $true))
+'FUNCS=' + $defs.Count
+foreach ($def in $defs) { . ([scriptblock]::Create($def.Extent.Text)) }
+
+# 関数がスクリプトから読む変数
+$srcPrefix = 'C:\src\'
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
+$Utf8Bom   = New-Object Text.UTF8Encoding $true
+
+$emoji = [char]::ConvertFromUtf32(0x1F600)
+$lone  = [string][char]0xD800
+$jp    = [string][char]0x65E5
+$lines = New-Object 'System.Collections.Generic.List[string]'
+$lines.Add('')
+for ($n = 0; $n -lt 6; $n++) {
+    $lines.Add("`t         3`tC:\src\d$n$emoji\")
+    $lines.Add("`t`t`t           1$n 2025/01/02 03:04:0$n`tC:\src\d$n$emoji\a$emoji.txt")
+    $lines.Add("`t`t`t          2$n 2025/01/03 04:05:0$n`tC:\src\d$n$emoji\$jp$n$lone.txt")
+    $lines.Add("`t         0`tC:\src\e$n$jp\")
+    $lines.Add("2026/12/03 10:00:0$n ERROR 5 (0x00000005) Scanning Source Directory C:\src\x$n\")
+    $lines.Add("`t`t`t         3$n`tC:\src\notime$n.txt")
+    $lines.Add("`t`t`t          4$n 2025/01/02 03:04:05`tD:\other\$n.txt")
+}
+$lines.Add("`t`t`t          99 2025/01/04 05:06:07`tC:\src\last$emoji.txt")
+$text = $lines -join "`r`n"
+
+# 壊れた文字を置き換えないよう、文字をそのままバイトに移して UTF-16 の記録にする
+function Write-RawLog([string]$Path, [string]$Content) {
+    $chars = $Content.ToCharArray()
+    $bytes = New-Object byte[] (2 + $chars.Length * 2)
+    $bytes[0] = 0xFF
+    $bytes[1] = 0xFE
+    [Buffer]::BlockCopy($chars, 0, $bytes, 2, $chars.Length * 2)
+    [IO.File]::WriteAllBytes($Path, $bytes)
+}
+$logPath = Join-Path $Work 'chunk-plan.log'
+Write-RawLog $logPath $text
+
+# ファイルの行とフォルダの行を、それぞれ読んだ順に並べる（1 回に読んだ部分の中では、フォルダとファイルを別に返すため）
+function Get-Parsed {
+    $files   = New-Object 'System.Collections.Generic.List[string]'
+    $folders = New-Object 'System.Collections.Generic.List[string]'
+    $reader  = Open-UnicodeReader $logPath
+    try {
+        while (Read-PlanChunk $reader) {
+            for ($i = 0; $i -lt $reader.Folders.Count; $i++) { $folders.Add($reader.Folders[$i] + '|' + $reader.EmptyFolders[$i]) }
+            for ($i = 0; $i -lt $reader.Files.Count; $i++) {
+                $time = if ($null -ne $reader.Times[$i]) { $reader.Times[$i].Ticks } else { '-' }
+                $files.Add($reader.Files[$i] + '|' + $reader.Sizes[$i] + '|' + $time)
+            }
+        }
+    } finally {
+        $reader.Stream.Dispose()
+    }
+    return @(($files -join "`n"), ($folders -join "`n"), $files.Count, $folders.Count)
+}
+
+$ChunkBytes = 1MB
+$ref = Get-Parsed
+'REF=' + $ref[2] + '/' + $ref[3]
+Copy-UnicodeLog $logPath (Join-Path $Work 'chunk-ref.txt')
+$refLog = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $Work 'chunk-ref.txt')))
+
+# 区切りが当たる場所（偶数の大きさのとき、ファイルの先頭から大きさの倍数のバイト）
+$pairAt = @(); $crAt = @()
+for ($k = 0; $k -lt $text.Length - 1; $k++) {
+    if ([char]::IsHighSurrogate($text[$k]) -and [char]::IsLowSurrogate($text[$k + 1])) { $pairAt += $k }
+    if ($text[$k] -eq "`r" -and $text[$k + 1] -eq "`n") { $crAt += $k }
+}
+$planBad = @(); $logBad = @(); $pairSplit = 0; $crSplit = 0
+for ($size = 4; $size -le 80; $size++) {
+    $ChunkBytes = $size
+    $got = Get-Parsed
+    if (-not ([string]::Equals($got[0], $ref[0], [StringComparison]::Ordinal) -and [string]::Equals($got[1], $ref[1], [StringComparison]::Ordinal))) { $planBad += $size }
+    $copyPath = Join-Path $Work "chunk-$size.txt"
+    Copy-UnicodeLog $logPath $copyPath
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($copyPath)) -ne $refLog) { $logBad += $size }
+    if ($size % 2 -eq 0) {
+        foreach ($k in $pairAt) { if ((2 + 2 * ($k + 1)) % $size -eq 0) { $pairSplit++ } }
+        foreach ($k in $crAt) { if ((2 + 2 * ($k + 1)) % $size -eq 0) { $crSplit++ } }
+    }
+}
+'PLAN_BAD=' + ($planBad -join ',')
+'LOG_BAD=' + ($logBad -join ',')
+'SPLIT=' + ($pairSplit -gt 0) + '/' + ($crSplit -gt 0)
+
+# 最後の部分（robocopy が止まったときの説明）: 64 KB 以下は全体、超えるときは最後の 64 KB（BOM は含まない）
+$ChunkBytes = 64KB
+$small = Read-UnicodeTail $logPath
+$bigPath = Join-Path $Work 'chunk-big.log'
+Write-RawLog $bigPath ((($text + "`r`n") * 60) + 'LAST LINE')
+$big = Read-UnicodeTail $bigPath
+'TAIL=' + [string]::Equals($small, $text, [StringComparison]::Ordinal) + '/' + ($big.EndsWith('LAST LINE', [StringComparison]::Ordinal) -and $big.Length -le 32768 -and $big.Length -ge 32700 -and $big[0] -ne [char]0xFEFF)
+'@, (New-Object Text.UTF8Encoding $true))
+    $result = Invoke-Helper $chunkScript @{ Tool = $tool; Work = $workRoot }
+    Assert-Equal 'ツールから関数を切り出せる' $result['FUNCS'] '5'
+    Assert-Equal 'まとめて読んだ件数（ファイル/フォルダ）' $result['REF'] '19/12'
+    Assert-Equal '区切りがサロゲートペアの途中と、CR と LF の間に当たる' $result['SPLIT'] 'True/True'
+    Assert-Equal '4～80 バイトずつ読んでも、ファイルとフォルダの行が同じ' $result['PLAN_BAD'] ''
+    Assert-Equal '4～80 バイトずつ読んでも、robocopy.log（UTF-8）が同じ' $result['LOG_BAD'] ''
+    Assert-Equal '記録の最後の部分（64 KB 以下は全体、超えると最後の 64 KB）' $result['TAIL'] 'True/True'
+    if ($result['OTHER']) { Assert-Equal '補助のスクリプトのエラー' $result['OTHER'] '' }
+
+    Write-Section '1.1.0: 新規と上書きが混ざる 2,000 件（記録を何回かに分けて読む）'
+    # コピーした後は記録を読み直して確かめるので、コピーする前に覚えた「新規か上書きか」の印が、読み直した順とずれないことを確かめる
+    $mix    = Join-Path $workRoot 'mix'
+    $mixDst = Join-Path $workRoot 'mix-dst'
+    $mixRels = New-Object 'System.Collections.Generic.List[string]'
+    $mixKinds = New-Object 'System.Collections.Generic.List[string]'
+    for ($i = 0; $i -lt 2000; $i++) {
+        $rel = 'd{0:D2}\ファイル_{1:D4}_{2}.txt' -f ($i % 20), $i, ('x' * ($i % 37))
+        New-TestFile "$mix\$rel" ($i % 50 + 1)
+        if ($i % 3 -eq 0) { New-TestFile "$mixDst\$rel" 999; $mixKinds.Add("$rel=上書き") } else { $mixKinds.Add("$rel=新規") }
+        $mixRels.Add($rel)
+    }
+    $run = Invoke-Tool 'mix-list' @($mix, $mixDst, '-ListOnly')
+    Assert-Equal '-ListOnly: 件数の行' ('{0}/{1}' -f $run.Code, $run.Log.Contains('新規 1,333 件・上書き 667 件')) '0/True'
+    # 2,000 件の文字列を画面に出さないよう、同じかどうかだけを出す
+    Assert-Equal '-ListOnly: 種類の列' ((Get-RowText (Read-Result $run.Dir).Files $mix @('種類')) -ceq (Join-Sorted $mixKinds)) 'True'
+    $run = Invoke-Tool 'mix-copy' @($mix, $mixDst, '-Force')
+    Assert-Equal 'コピー: 種類と結果の列' ((Get-RowText (Read-Result $run.Dir).Files $mix @('種類', '結果')) -ceq (Join-Sorted ($mixKinds | ForEach-Object { $_ + '/コピーした' }))) 'True'
+    Assert-Equal 'コピー: コピー先のファイル' ('{0}/{1}' -f $run.Code, (Get-CopyMismatch $mix $mixDst $mixRels)) '0/'
+
+    Write-Section '1.1.0: コピーできなかったファイル（結果の「失敗」）'
+    # コピー元のファイルを、共有なしで開いたままにして、robocopy が読めないようにする。待たないよう、試し直しを 0 回にしたコピーで動かす。
+    # 上書きできなかったファイルは、コピー先に古い内容が残る（今のコピー元とも比べてから「失敗」にする）
+    $fl    = Join-Path $workRoot 'fl'
+    $flDst = Join-Path $workRoot 'fl-dst'
+    New-TestFile "$fl\ok.txt" 3
+    New-TestFile "$fl\new-locked.txt" 4
+    New-TestFile "$fl\over-locked.txt" 5
+    New-TestFile "$flDst\over-locked.txt" 9
+    $noRetry = New-PatchedTool 'no-retry' @('/MT:8 /R:3 /W:5', '/MT:8 /R:0 /W:0')
+    $locks = @()
+    try {
+        foreach ($name in 'new-locked.txt', 'over-locked.txt') { $locks += [IO.File]::Open("$fl\$name", 'Open', 'Read', 'None') }
+        $run = Invoke-Tool 'fail-copy' @($fl, $flDst, '-Force') -ToolPath $noRetry
+    } finally {
+        foreach ($lock in $locks) { $lock.Close() }
+    }
+    $x = Read-Result $run.Dir
+    Assert-Equal '終了コードと結果の行' ('{0}/{1}' -f $run.Code, ((Get-SummaryLine $x.Summary '結果: ') -match '^結果: コピーできなかったファイルが 2 件あります。files\.csv と robocopy\.log を確認してください（コピー 1 件  所要 [\d.]+秒）$')) '1/True'
+    Assert-Equal 'files.csv の種類と結果' (Get-RowText $x.Files $fl @('種類', '結果')) (Join-Sorted @('new-locked.txt=新規/失敗', 'ok.txt=新規/コピーした', 'over-locked.txt=上書き/失敗'))
+
+    Write-Section '1.1.0: ファイルが多くてもメモリを多く使わない（偽の robocopy で 30 万件）'
+    # 本物のファイルを 30 万個作らずに、robocopy の代わりに用意した記録を写す偽物で確かめる。1.0.2 はファイル 1 件ごとに
+    # オブジェクトを作って持ち、1 件あたり約 7 KB 使った（30 万件で 2 GB 前後）
+    $fakeSrc   = Join-Path $workRoot 'fake-src'
+    $fakeLog   = Join-Path $workRoot 'fake-plan.log'
+    $fakeCount = 300000
+    $memLimit  = 600
+    New-TestFile "$fakeSrc\real.txt" 1
+    $writer = [IO.StreamWriter]::new($fakeLog, $false, [Text.Encoding]::Unicode)
+    try {
+        for ($i = 0; $i -lt $fakeCount; $i++) {
+            if ($i % 1000 -eq 0) { $writer.WriteLine("`t      1000`t$fakeSrc\d$($i / 1000)\") }
+            $writer.WriteLine("`t`t`t        1234 2025/01/02 03:04:05`t$fakeSrc\d$([math]::Floor($i / 1000))\file_$i.txt")
+        }
+    } finally {
+        $writer.Dispose()
+    }
+    $fakeRobocopy = Join-Path $workRoot 'fake-robocopy.ps1'
+    [IO.File]::WriteAllText($fakeRobocopy, (@'
+# 偽の robocopy: /UNILOG: の場所に、用意した記録を写すだけ（終了コード 1 は「コピーするファイルがある」）
+$unilog = @($args | Where-Object { "$_" -like '/UNILOG:*' })
+[IO.File]::Copy('FAKE_LOG', ([string]$unilog[0]).Substring(8), $true)
+exit 1
+'@).Replace('FAKE_LOG', $fakeLog), (New-Object Text.UTF8Encoding $true))
+    $fakeTool  = New-PatchedTool 'fake-robocopy' @('$RobocopyExe   = Join-Path ([Environment]::SystemDirectory) ''Robocopy.exe''', ('$RobocopyExe   = ''{0}''' -f $fakeRobocopy))
+    $memScript = Join-Path $workRoot 'mem-check.ps1'
+    [IO.File]::WriteAllText($memScript, @'
+param([string]$Tool, [string]$Source, [string]$Destination, [string]$Out)
+& $Tool -Source $Source -Destination $Destination -ListOnly -OutputFolder $Out *> $null
+'CODE=' + $LASTEXITCODE
+'PEAK_MB=' + [math]::Round([Diagnostics.Process]::GetCurrentProcess().PeakPagedMemorySize64 / 1MB)
+'@, (New-Object Text.UTF8Encoding $true))
+    $result  = Invoke-Helper $memScript @{ Tool = $fakeTool; Source = $fakeSrc; Destination = "$workRoot\fake-dst"; Out = "$workRoot\out\fake" }
+    $fakeDir = Get-RunDir "$workRoot\out\fake"
+    $fakeSummary = Get-FileText $fakeDir 'summary.txt'
+    Assert-Equal '終了コードと件数の行' ('{0}/{1}/{2}' -f $result['CODE'], $fakeSummary.Contains('コピーするファイル 300,000 件（'), $fakeSummary.Contains('新規 300,000 件・上書き 0 件')) '0/True/True'
+    Assert-Equal 'files.csv の行数（見出しと 30 万件）' (Get-LineCount $fakeDir 'files.csv') ($fakeCount + 1)
+    Assert-Equal ('メモリの最大が {0} MB 未満（{1} MB）' -f $memLimit, $result['PEAK_MB']) ([int]$result['PEAK_MB'] -lt $memLimit) 'True'
+    # 大きなファイルを後のテストに残さない
+    foreach ($file in @($fakeLog, (Join-Path $fakeDir 'files.csv'), (Join-Path $fakeDir 'robocopy.log'))) { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) } }
+
+    Write-Section '1.1.0: 進み具合の表示'
+    # 表示を変える間隔を 0 にしたコピーを、PowerShell の中で動かして、進み具合の表示を受け取る
+    $progressTool   = New-PatchedTool 'progress' @('$ProgressMs    = 500 ', '$ProgressMs    = 0   ')
+    $progressScript = Join-Path $workRoot 'progress-check.ps1'
+    [IO.File]::WriteAllText($progressScript, @'
+param([string]$Tool, [string]$Source, [string]$Destination, [string]$Out, [string]$Mode)
+$ps = [powershell]::Create()
+$p  = @{ Source = $Source; Destination = $Destination; OutputFolder = $Out }
+if ($Mode -eq 'copy') { $p['Force'] = $true } else { $p['ListOnly'] = $true }
+[void]$ps.AddCommand($Tool).AddParameters($p)
+$null = $ps.Invoke()
+'STATUS=' + (@($ps.Streams.Progress | Where-Object { $_.RecordType -eq 'Processing' } | ForEach-Object { $_.StatusDescription -replace '\d[\d,]*', 'N' } | Select-Object -Unique) -join ' | ')
+'@, (New-Object Text.UTF8Encoding $true))
+    $result = Invoke-Helper $progressScript @{ Tool = $progressTool; Source = $ls; Destination = "${lsDst}-progress"; Out = "$workRoot\out\progress-list"; Mode = 'list' }
+    Assert-Equal '-ListOnly' $result['STATUS'] 'コピーするファイルを調べています | コピーするファイルを調べています（N 件） | 一覧を保存しています（N / N 件）'
+    $result = Invoke-Helper $progressScript @{ Tool = $progressTool; Source = $ls; Destination = "${lsDst}-progress"; Out = "$workRoot\out\progress-copy"; Mode = 'copy' }
+    Assert-Equal 'コピー' $result['STATUS'] 'コピーするファイルを調べています | コピーするファイルを調べています（N 件） | コピーしたファイルを確かめています（N / N 件）'
+
     Write-Section '一時的な記録'
     Assert-Equal 'ツールが一時的な記録を残さない（すべての実行の後）' (Get-TempLogCount) 0
+} catch {
+    # 途中で止まったら失敗に数える（catch がないと、止まるエラーの後に何も言わずに END まで進む）
+    '  FAIL  テストが途中で止まりました: {0}' -f $_.Exception.Message
+    $script:failCount++
 } finally {
     # アクセス拒否と subst を戻してから消す
     foreach ($path in $denied) { $null = & icacls.exe $path /remove:d "*$userSid" 2>&1 }
