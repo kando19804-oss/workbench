@@ -1877,7 +1877,11 @@ function New-MergedMatrix([string]$Name, $Servers) {
 
     $order = Get-MergedOrder $keyLists
     # 文字の番号の順（キーは大文字にそろえてある）。5.1 と 7 で同じ順になる
-    if ($mdef.SortByKey) { [Array]::Sort([string[]]$order, [Collections.Generic.IComparer[string]][StringComparer]::Ordinal) }
+    # [Array]::Sort に型の違う配列を渡すと、写しを並べて終わるので、string[] の変数に入れてから並べる
+    if ($mdef.SortByKey) {
+        [string[]]$order = $order
+        [Array]::Sort($order, [Collections.Generic.IComparer[string]][StringComparer]::Ordinal)
+    }
     $rows = [System.Collections.Generic.List[object]]::new()
     $diffCount = 0
     foreach ($key in $order) {
@@ -1949,9 +1953,13 @@ function Get-MergeScreenLines($Servers, $Diffs, $Merged) {
         })
         $width = 0
         foreach ($group in $shown) { $width = [math]::Max($width, (Get-DisplayWidth $group[0])) }
-        foreach ($group in $shown) { $lines.Add(('   ' + (Format-Cell $group[0] $width $false) + '  ' + $group[1]).TrimEnd()) }
-        if ($hidden -gt 0) {
-            $lines.Add((Format-Invariant '   （ほか {0:N0} 通り。parameters.csv を確認してください）' $hidden))
+        # 「ほか N 通り」は、値の行のすぐ後ろ（「（なし）」「（取れませんでした）」の前）に出す
+        $valueShown = [math]::Min($GroupLimit, $diff.ValueCount)
+        for ($i = 0; $i -lt $shown.Count; $i++) {
+            $lines.Add(('   ' + (Format-Cell $shown[$i][0] $width $false) + '  ' + $shown[$i][1]).TrimEnd())
+            if ($i -eq $valueShown - 1 -and $hidden -gt 0) {
+                $lines.Add((Format-Invariant '   （ほか {0:N0} 通り。parameters.csv を確認してください）' $hidden))
+            }
         }
     }
 
