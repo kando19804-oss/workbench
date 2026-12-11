@@ -118,9 +118,11 @@ function Get-Clean($Value) {
     return $text
 }
 
-# ツールの処理を書き換えたコピーを作る。Pairs は @(元, 置き換え) の配列。元の文字列は、ちょうど 1 か所だけあること
-function New-PatchedTool([string]$Name, [object[]]$Pairs) {
-    $text = [IO.File]::ReadAllText($repoTool)
+# ツールの処理を書き換えたコピーを作る。Pairs は @(元, 置き換え) の配列。元の文字列は、ちょうど 1 か所だけあること。
+# Source は書き換える元のファイル（省略するとリポジトリのツール。前の版を git から取り出したものを渡すこともある）
+function New-PatchedTool([string]$Name, [object[]]$Pairs, [string]$Source) {
+    if (-not $Source) { $Source = $repoTool }
+    $text = [IO.File]::ReadAllText($Source)
     foreach ($pair in $Pairs) {
         $count = [regex]::Matches($text, [regex]::Escape($pair[0])).Count
         if ($count -ne 1) { throw ('書き換える場所が {0} か所あります: {1}' -f $count, $pair[0]) }
@@ -163,7 +165,8 @@ function Invoke-Fake([hashtable]$ToolArgs, [string]$Scenario, [hashtable]$Env, [
     $code = $LASTEXITCODE
     foreach ($key in $vars.Keys) { [Environment]::SetEnvironmentVariable($key, $null) }
     $dir = $null
-    if ($ToolArgs.ContainsKey('OutputFolder')) { $dir = Get-RunDir ([string]$ToolArgs['OutputFolder']) }
+    # \\?\ 付きの保存先は、5.1 の Join-Path が例外を出すので、結果のフォルダを探さない（呼んだ側で確かめる）
+    if ($ToolArgs.ContainsKey('OutputFolder') -and -not ([string]$ToolArgs['OutputFolder']).StartsWith('\\?\')) { $dir = Get-RunDir ([string]$ToolArgs['OutputFolder']) }
     $summary = ''
     if ($dir -and [IO.File]::Exists((Join-Path $dir 'summary.txt'))) { $summary = [IO.File]::ReadAllText((Join-Path $dir 'summary.txt')) }
     [pscustomobject]@{ Code = $code; Log = (ConvertTo-FlatText $log); RawLog = $log; Dir = $dir; Summary = $summary }
@@ -219,6 +222,112 @@ function Get-Width([string]$Text) {
     $width = 0
     foreach ($ch in $Text.ToCharArray()) { if ([int]$ch -lt 0x100 -or ([int]$ch -ge 0xFF61 -and [int]$ch -le 0xFF9F)) { $width++ } else { $width += 2 } }
     return $width
+}
+
+# CSV の 1 行（このツールの書き方。すべての値を " で囲む）
+function ConvertTo-TestCsvLine([string[]]$Fields) { '"' + (@(foreach ($field in $Fields) { $field.Replace('"', '""') }) -join '","') + '"' }
+
+# 結果のフォルダを写す。260 文字を超える場所にも写せるように、\\?\ を付けて 1 ファイルずつ写す
+function Copy-ResultFolder([string]$From, [string]$To) {
+    [void][IO.Directory]::CreateDirectory('\\?\' + $To)
+    foreach ($file in [IO.Directory]::GetFiles('\\?\' + $From)) { [IO.File]::Copy($file, ('\\?\' + $To + '\' + [IO.Path]::GetFileName($file)), $true) }
+}
+
+# 結果のファイルを行ごとに書き換える（このツールと同じく、BOM 付き UTF-8・CRLF で書く）。Edit は行の配列を受け取り、書き換えた行を返す
+function Edit-ResultFile([string]$FilePath, [scriptblock]$Edit) {
+    $long = '\\?\' + $FilePath
+    $lines = [string[]]@(& $Edit ([string[]][IO.File]::ReadAllLines($long, [Text.Encoding]::UTF8)))
+    [IO.File]::WriteAllLines($long, $lines, (New-Object Text.UTF8Encoding $true))
+}
+
+# parameters.csv の行の値と備考を変える。Value が $null なら行を消す
+function Set-ParamLine([string[]]$Lines, [string]$Category, [string]$Name, $Value, [string]$Note = '') {
+    $head = (ConvertTo-TestCsvLine @($Category, $Name)) + ','
+    foreach ($line in $Lines) {
+        if (-not $line.StartsWith($head, [StringComparison]::Ordinal)) { $line; continue }
+        if ($null -ne $Value) { ConvertTo-TestCsvLine @($Category, $Name, [string]$Value, $Note) }
+    }
+}
+
+# 偽の環境で集めた結果を写して、別のサーバーの結果に見せる。summary.txt の 2 行目（ホスト名・実行日時・管理者）と 1 行目の版
+# （Version が空なら変えない）、parameters.csv のホスト名と完全修飾ドメイン名、ローカルグループのメンバーに付いた元のホスト名を書き換える。
+# Edits は @{ ファイル名 = { param([string[]]$Lines) 書き換えた行 } }
+function New-InventoryCopy([string]$From, [string]$To, [string]$HostName, [string]$Fqdn, [string]$Time, [string]$Admin = 'はい', [string]$Version = '1.1.0', [hashtable]$Edits) {
+    Copy-ResultFolder $From $To
+    $oldHost = ''
+    foreach ($line in [IO.File]::ReadAllLines(('\\?\' + $To + '\parameters.csv'), [Text.Encoding]::UTF8)) {
+        if ($line.StartsWith('"コンピューター","ホスト名",', [StringComparison]::Ordinal)) { $oldHost = $line.Split('"')[5] }
+    }
+    Edit-ResultFile "$To\summary.txt" {
+        param([string[]]$Lines)
+        if ($Version) { $Lines[0] = $Lines[0] -replace '\(Get-ServerInventory [0-9.]+\)', ('(Get-ServerInventory {0})' -f $Version) }
+        $Lines[1] = '{0}   {1}   管理者: {2}' -f $HostName, $Time, $Admin
+        $Lines
+    }
+    Edit-ResultFile "$To\parameters.csv" {
+        param([string[]]$Lines)
+        $Lines = Set-ParamLine $Lines 'コンピューター' 'ホスト名' $HostName
+        Set-ParamLine $Lines 'コンピューター' '完全修飾ドメイン名' $Fqdn
+    }
+    Edit-ResultFile "$To\localgroups.csv" { param([string[]]$Lines) foreach ($line in $Lines) { $line.Replace(('"' + $oldHost + '\'), ('"' + $HostName + '\')) } }
+    if ($Edits) { foreach ($name in $Edits.Keys) { Edit-ResultFile "$To\$name" $Edits[$name] } }
+    return $To
+}
+
+# -Merge で並べる。本番と同じく -File で起動し、Merge はカンマ区切りの 1 つの文字列で渡す。
+# More はほかの引数（'-NoSave' など）。-NoSave も -OutputFolder もなければ、保存先を毎回別のフォルダにする
+function Invoke-Merge([string]$Merge, [string[]]$More = @(), [string]$ToolPath) {
+    if (-not $ToolPath) { $ToolPath = $tool }
+    $script:runNumber++
+    $argList = @('-Merge', $Merge) + @($More)
+    $out = $null
+    $at = [array]::IndexOf([string[]]@($More), '-OutputFolder')
+    if ($at -ge 0) { $out = $More[$at + 1] }
+    elseif (-not (@($More) -contains '-NoSave')) {
+        $out = Join-Path $workRoot ('merge_out_{0}' -f $script:runNumber)
+        $argList += @('-OutputFolder', $out)
+    }
+    $log  = & $Exe -NoProfile -ExecutionPolicy Bypass -File $ToolPath @argList 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    $dir = $null
+    if ($out -and -not $out.StartsWith('\\?\')) { $dir = Get-RunDir $out }
+    $summary = ''
+    if ($dir -and [IO.File]::Exists((Join-Path $dir 'summary.txt'))) { $summary = [IO.File]::ReadAllText((Join-Path $dir 'summary.txt')) }
+    [pscustomobject]@{ Code = $code; Log = (ConvertTo-FlatText $log); RawLog = $log; Dir = $dir; Summary = $summary; Lines = [string[]]@($summary -split '\r?\n') }
+}
+
+# 並べた parameters.csv の行を「違い|サーバーごとの値|備考」にする（="..." は外す）。行がなければ「（行なし）」
+function Get-MergedParam($Run, [string]$Category, [string]$Name, [string[]]$Labels) {
+    $found = @(Read-Result $Run 'parameters.csv' | Where-Object { $_.'分類' -eq $Category -and (Get-Clean $_.'項目') -eq $Name })
+    if ($found.Count -eq 0) { return '（行なし）' }
+    return (@($found[0].'違い') + @(foreach ($label in $Labels) { Get-Clean $found[0].$label }) + @(Get-Clean $found[0].'備考')) -join '|'
+}
+
+# 並べた一覧の CSV のすべての行を、値だけを | でつないだ文字列にして / で並べる
+function Get-MergedRows($Run, [string]$File) {
+    $rows = @(Read-Result $Run $File)
+    if ($rows.Count -eq 0) { return '' }
+    $names = @($rows[0].PSObject.Properties | ForEach-Object { $_.Name })
+    return (@($rows | ForEach-Object { Get-RowText $_ $names }) -join ' / ')
+}
+
+# 画面（summary.txt）で、First の行から Count 行を / でつなぐ。First の行がなければ「（行がない）」
+function Get-LinesAt([string[]]$Lines, [string]$First, [int]$Count) {
+    $i = [array]::IndexOf($Lines, $First)
+    if ($i -lt 0) { return '（行がない）: ' + $First }
+    return (@($Lines[$i..([math]::Min($Lines.Count - 1, $i + $Count - 1))]) -join ' / ')
+}
+
+# 画面の「■ 一覧」の表を「一覧=行/違いのある行」にして ; で並べる
+function Get-ListTable([string[]]$Lines) {
+    $i = [array]::IndexOf($Lines, '■ 一覧')
+    if ($i -lt 0) { return '（表がない）' }
+    $cells = @(for ($j = $i + 2; $j -lt $Lines.Count; $j++) {
+        $match = [regex]::Match($Lines[$j], '^ (\S+)\s+([0-9,]+)\s+(\S+)$')
+        if (-not $match.Success) { break }
+        '{0}={1}/{2}' -f $match.Groups[1].Value, $match.Groups[2].Value, $match.Groups[3].Value
+    })
+    return ($cells -join ';')
 }
 
 #endregion
@@ -857,7 +966,7 @@ exit $LASTEXITCODE
     #region 保存の失敗と想定外のエラー
 
     Write-Section '保存の失敗と想定外のエラー'
-    $saveFailTool = New-PatchedTool 'savefail' ($fakePairs + , @("            Save-Csv (ConvertTo-LongPath (Join-Path `$runDir 'skipped.csv')) `$SkipColumns `$skipRows", "            throw 'disk full'"))
+    $saveFailTool = New-PatchedTool 'savefail' ($fakePairs + , @("            Save-Csv (ConvertTo-LongPath (Join-FilePath `$runDir 'skipped.csv')) `$SkipColumns `$skipRows", "            throw 'disk full'"))
     $saveFail = Invoke-Fake @{} 'a' @{ FAKE_FAIL = 'Get-Disk' } $saveFailTool
     Assert-Equal '保存できない: 警告' (Test-Contains $saveFail.Log '結果を保存できませんでした: disk full') 'True'
     Assert-Equal '保存できない: 作ったフォルダを消す' ([string]$saveFail.Dir) ''
@@ -979,6 +1088,383 @@ exit $LASTEXITCODE
 
     #endregion
 
+    #region 結果を並べる（-Merge）
+
+    Write-Section '結果を並べる（-Merge。偽の環境で集めた結果を写して、別のサーバーの結果に見せる）'
+    $repoRoot  = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+    $mergeRoot = Join-Path $workRoot 'merge'
+    $inv       = Join-Path $mergeRoot 'inv'
+    $labels    = 'AP01', 'AP02', 'DB01'
+
+    # AP01 は a（クライアント）のまま
+    $ap01 = New-InventoryCopy $a.Dir "$inv\ServerInventory_AP01_20261210_213000" 'AP01' 'ap01.corp.example.local' '2026-12-10 21:30:00'
+    $ap02 = New-InventoryCopy $a.Dir "$inv\ServerInventory_AP02_20261210_213512" 'AP02' 'ap02.corp.example.local' '2026-12-10 21:35:12' -Edits @{
+        'parameters.csv' = {
+            param([string[]]$Lines)
+            $Lines = Set-ParamLine $Lines 'OS' 'ビルド' '="26100.2034"'
+            $Lines = Set-ParamLine $Lines '時刻同期' '種類' 'NTP' 'グループポリシー'
+            $Lines = Set-ParamLine $Lines 'メモリ' 'スロット DIMM1 (2)' $null
+            Set-ParamLine $Lines '電源' '電源プラン' 'Balanced'
+        }
+        # AP01 にない名前（AbSvc、A-Svc、DnsCache）を足し、CDPUserSvc を除く。出てきた順に並べると名前の順にならず、文化圏の規則で
+        # 並べると A-Svc と AbSvc の順が入れ替わる（レビューの指摘: 名前の順の一覧が、並べた後に崩れていた）。
+        # Svc1 は「不明」（比べない）、trigsvc は大文字と小文字だけが違う（同じ行に突き合わせる）
+        'services.csv' = {
+            param([string[]]$Lines)
+            $Lines[0]
+            ConvertTo-TestCsvLine @('AbSvc', 'Ab Service', '手動', '停止', 'LocalSystem')
+            ConvertTo-TestCsvLine @('A-Svc', 'A Service', '手動', '停止', 'LocalSystem')
+            ConvertTo-TestCsvLine @('DnsCache', 'DNS Client', '自動', '実行中', 'NT AUTHORITY\NetworkService')
+            ConvertTo-TestCsvLine @('Svc1', 'Service One', '不明', '実行中', '')
+            ConvertTo-TestCsvLine @('trigsvc', 'Trig', '手動（トリガー）', '停止', 'NT AUTHORITY\LocalService')
+            ConvertTo-TestCsvLine @('Zeta', 'Z', '無効', '停止', 'LocalSystem')
+        }
+        # バージョンが違う、AP01 だけにある、名前に " と , を含む
+        'software.csv' = {
+            param([string[]]$Lines)
+            $Lines[0]
+            ConvertTo-TestCsvLine @('App One', '64 ビット', '="16.0, 16.2"', 'Pub', '')
+            ConvertTo-TestCsvLine @('Tool "X", Ver', '64 ビット', '="2.0"', 'Tool Co', '')
+        }
+        # インストール日だけが違う（更新プログラムは、あるかないかだけで判定する）
+        'hotfixes.csv'   = { param([string[]]$Lines) foreach ($line in $Lines) { $line.Replace('"KB3","Update","=""2026-10-17"""', '"KB3","Update","=""2026-10-18"""') } }
+        'localusers.csv' = { param([string[]]$Lines) foreach ($line in $Lines) { $line.Replace('"Guest","無効"', '"Guest","有効"') } }
+        # 値の比較では、大文字と小文字を区別する
+        'shares.csv'     = { param([string[]]$Lines) foreach ($line in $Lines) { $line.Replace('"DATA","D:\Data"', '"DATA","D:\data"') } }
+    }
+    # DB01 は c（端のケース。UAC が無効で通知のレベルが空欄、電源プランが取れない、スタートアップが「不明」のサービス）
+    $db01 = New-InventoryCopy $c.Dir "$inv\ServerInventory_DB01_20261210_214003" 'DB01' 'db01.corp.example.local' '2026-12-10 21:40:03' 'いいえ' '1.0.1' -Edits @{
+        # 取れなかった値（比べない）
+        'parameters.csv' = { param([string[]]$Lines) Set-ParamLine $Lines 'CPU' '最大クロック' '' '取れませんでした（権限なし）' }
+        'hotfixes.csv'   = { param([string[]]$Lines) @($Lines | Where-Object { -not $_.StartsWith('"KB0",') }) }
+        # 対象外の一覧（ドメインコントローラーのローカルユーザーと同じ形）。列は - にし、取れなかった項目には数えない
+        'localusers.csv' = { param([string[]]$Lines) $Lines[0] }
+        'skipped.csv'    = { param([string[]]$Lines) $Lines; ConvertTo-TestCsvLine @('対象外', 'ローカルユーザー', 'ドメインコントローラーには、ローカルユーザーとローカルグループがありません') }
+    }
+    # 一覧の CSV がない（そのサーバーのその一覧だけを、読めなかったものとする）
+    [IO.File]::Delete("$db01\shares.csv")
+    # 3 台とも同じ文の備考（サーバーの名前を付けない）
+    foreach ($dir in $ap01, $ap02, $db01) { Edit-ResultFile "$dir\parameters.csv" { param([string[]]$Lines) Set-ParamLine $Lines 'OS' 'タイムゾーン' '(UTC+09:00) 大阪、札幌、東京' '共通の備考' } }
+    # 同じサーバーの古い結果（完全修飾ドメイン名の大文字と小文字だけが違う）。使ってしまうと、AP01 のビルドが 26100.1 になる
+    $oldAp01 = New-InventoryCopy $a.Dir "$inv\ServerInventory_AP01_20261209_100000" 'AP01' 'AP01.CORP.EXAMPLE.LOCAL' '2026-12-09 10:00:00' 'はい' '1.0.0' -Edits @{
+        'parameters.csv' = { param([string[]]$Lines) Set-ParamLine $Lines 'OS' 'ビルド' '="26100.1"' }
+    }
+    # Excel で上書き保存したもの（値を " で囲まない）
+    $broken = "$inv\broken"
+    Copy-ResultFolder $ap01 $broken
+    Edit-ResultFile "$broken\parameters.csv" { param([string[]]$Lines) foreach ($line in $Lines) { $line.Replace('"', '') } }
+    # 関係のないフォルダと、前に並べた結果のフォルダ（どちらも黙って飛ばす）
+    Write-Text "$inv\memo\memo.txt" 'memo'
+    $mergedDir = "$inv\ServerInventoryMerged_20261211_100000"
+    Write-Text "$mergedDir\summary.txt" "パラメータシート出力 (Get-ServerInventory 1.1.0)`r`n結果を並べます   2026-12-11 10:00:00`r`n"
+    Write-Text "$mergedDir\parameters.csv" ('"分類","項目","違い","AP01","備考"' + "`r`n")
+
+    $m = Invoke-Merge $inv
+    Assert-Equal '並べる: 終了コード' $m.Code '0'
+    Assert-Equal '並べる: 保存先のフォルダの名前' ([regex]::IsMatch((Split-Path -Leaf ([string]$m.Dir)), '^ServerInventoryMerged_\d{8}_\d{6}$')) 'True'
+    $matrixColumns = @('違い') + $labels
+    $mergeColumns = [ordered]@{
+        'servers.csv'     = 'ホスト名', '完全修飾ドメイン名', '実行日時', '管理者', '版', 'フォルダ'
+        'parameters.csv'  = @('分類', '項目', '違い') + $labels + @('備考')
+        'disks.csv'       = @('ホスト名') + $Columns['disks.csv']
+        'volumes.csv'     = @('ホスト名') + $Columns['volumes.csv']
+        'network.csv'     = @('ホスト名') + $Columns['network.csv']
+        'routes.csv'      = @('ホスト名') + $Columns['routes.csv']
+        'features.csv'    = @('名前', '表示名', '種類', '親') + $matrixColumns
+        'software.csv'    = @('名前', 'ビット', '発行元') + $matrixColumns
+        'hotfixes.csv'    = @('KB 番号', '種類') + $matrixColumns
+        'services.csv'    = @('サービス名', '表示名') + $matrixColumns
+        'localusers.csv'  = @('ユーザー名') + $matrixColumns
+        'localgroups.csv' = @('グループ名', 'メンバー名') + $matrixColumns
+        'shares.csv'      = @('共有名', '種類') + $matrixColumns
+        'skipped.csv'     = 'ホスト名', '理由', '項目', '詳細'
+    }
+    $mFiles = @(if ($m.Dir) { Get-ChildItem -LiteralPath $m.Dir -File | ForEach-Object { $_.Name } | Sort-Object })
+    Assert-Equal '並べる: 保存するファイル' ($mFiles -join ',') ((@($mergeColumns.Keys) + 'summary.txt' | Sort-Object) -join ',')
+    foreach ($file in $mergeColumns.Keys) {
+        $path = [IO.Path]::Combine([string]$m.Dir, $file)
+        $bytes = if ([IO.File]::Exists($path)) { [IO.File]::ReadAllBytes($path) } else { [byte[]]@() }
+        $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        $head = @(Get-RawLines $m $file)
+        Assert-Equal ("並べる: $file の BOM と見出し") ('{0}/{1}' -f $bom, $(if ($head.Count -gt 0) { $head[0] } else { '' })) ('True/"' + ($mergeColumns[$file] -join '","') + '"')
+    }
+
+    # 同じサーバーは新しい結果だけを使い、読めない結果・関係のないフォルダ・並べた結果のフォルダは使わない
+    Assert-Equal '並べる: servers.csv' (Get-MergedRows $m 'servers.csv') ('AP01|ap01.corp.example.local|2026-12-10 21:30:00|はい|1.1.0|{0} / AP02|ap02.corp.example.local|2026-12-10 21:35:12|はい|1.1.0|{1} / DB01|db01.corp.example.local|2026-12-10 21:40:03|いいえ|1.0.1|{2}' -f $ap01, $ap02, $db01)
+
+    $expectMerged = [ordered]@{
+        'コンピューター|ホスト名'         = '-|AP01|AP02|DB01|'
+        'コンピューター|シリアル番号'     = '-|SN-0001|SN-0001|SN-0001|'
+        'OS|最終起動'                     = '-|2026-11-11 20:43:19|2026-11-11 20:43:19|2026-11-11 20:43:19|'
+        'コンピューター|メーカー'         = '|FakeMaker|FakeMaker|FakeMaker|'
+        'OS|ビルド'                       = 'あり|26100.2033|26100.2034|26100|'
+        'OS|バージョン'                   = 'あり|24H2|24H2||'
+        'OS|タイムゾーン'                 = '|(UTC+09:00) 大阪、札幌、東京|(UTC+09:00) 大阪、札幌、東京|(UTC+09:00) 大阪、札幌、東京|共通の備考'
+        'メモリ|スロット DIMM1 (2)'       = 'あり|4.0 GB、2,666 MHz||4.0 GB、2,666 MHz|'
+        'CPU|最大クロック'                = '|2,000 MHz|2,000 MHz||DB01: 取れませんでした（権限なし）'
+        '時刻同期|種類'                   = 'あり|NTP|NTP|同期しない（NoSync）|AP01, DB01: この PC の設定 / AP02: グループポリシー'
+        'Windows Update|WSUS サーバー'    = '|なし|なし|なし|DB01: WUServer（http://old:8530）はありますが、UseWUServer が 1 でないため使われません'
+        '電源|電源プラン'                 = 'あり|High performance|Balanced||DB01: 取れませんでした（その他のエラー）'
+        'UAC|通知のレベル'                = 'あり|既定（デスクトップを暗転しない）|既定（デスクトップを暗転しない）||DB01: UAC が無効です'
+    }
+    foreach ($key in $expectMerged.Keys) {
+        $parts = $key.Split('|')
+        Assert-Equal ('並べる: ' + $key) (Get-MergedParam $m $parts[0] $parts[1] $labels) $expectMerged[$key]
+    }
+    # あとのサーバーにだけある行は、そのサーバーで直前にあった行の後ろに入れる（DB01 の「ページファイル」は「管理」の後ろ）
+    Assert-Equal '並べる: 行の順（あとのサーバーにだけある行）' ((@(Read-Result $m 'parameters.csv' | Where-Object { $_.'分類' -eq '仮想メモリ' } | ForEach-Object { Get-Clean $_.'項目' })) -join ',') '管理,ページファイル,ページファイル C:\pagefile.sys'
+    Assert-Equal '並べる: 値は ="..." のまま写す' (Test-Contains (@(Get-RawLines $m 'parameters.csv') -join "`n") '"OS","ビルド","あり","=""26100.2033""","=""26100.2034""","=""26100""",""') 'True'
+
+    Assert-Equal '並べる: 役割と機能' (Get-MergedRows $m 'features.csv') 'Feat-A|Feature A|Windows の機能|||○|○|○ / Feat-B|Feature B|Windows の機能|||○|○|○'
+    Assert-Equal '並べる: ソフト（名前とビットで突き合わせ、バージョンを並べる）' (Get-MergedRows $m 'software.csv') '=Calc App|32 ビット||あり|1.2.3|| / App One|64 ビット|Pub|あり|16.0, 16.1|16.0, 16.2| / Tool "X", Ver|64 ビット|Tool Co|あり||2.0|'
+    Assert-Equal '並べる: 更新プログラム（あるかないかだけ）' (Get-MergedRows $m 'hotfixes.csv') 'KB1|Security Update||2026-10-17|2026-10-17|2026-10-17 / KB3|Update||2026-10-17|2026-10-18|2026-10-17 / KB2|Update||2026-01-15|2026-01-15|2026-01-15 / KB0|Update|あり|○|○|'
+    Assert-Equal '並べる: サービス（名前の順・文字の番号の順・「不明」は比べない）' (Get-MergedRows $m 'services.csv') 'A-Svc|A Service|あり||手動| / AbSvc|Ab Service|あり||手動| / CDPUserSvc|Connected Devices|あり|自動||自動 / CDPUserSvc_ab12|Connected Devices_ab12|あり|||自動 / DnsCache|DNS Client|あり||自動| / LSM|Local Session Manager|あり|||自動（遅延） / Svc1|Service One||自動（遅延）|不明|自動（遅延） / TrigSvc|Trig|あり|手動（トリガー）|手動（トリガー）|手動 / Zeta|Z||無効|無効|無効 / ZUnread|Unread Service|あり|||不明'
+    Assert-Equal '並べる: ローカルユーザー（対象外のサーバーは -）' (Get-MergedRows $m 'localusers.csv') 'admin||有効|有効|- / Guest|あり|無効|有効|-'
+    Assert-Equal '並べる: ローカルグループ（自分の名前のメンバーは .\ にそろえる）' (Get-MergedRows $m 'localgroups.csv') 'Administrators|.\admin||○|○|○ / Administrators|CORP\Domain Admins||○|○|○'
+    Assert-Equal '並べる: 共有フォルダ（読めなかったサーバーは -）' (Get-MergedRows $m 'shares.csv') '2026-10-31|ディスク||D:\x|D:\x|- / C$|管理共有||C:\|C:\|- / DATA|ディスク|あり|D:\Data|D:\data|- / IPC$|IPC||○|○|- / PRN|プリンター||○|○|- / TMP|1073741824||D:\t|D:\t|-'
+    $mDisks = @(Read-Result $m 'disks.csv')
+    Assert-Equal '縦に積む: ホスト名の列' (@($mDisks | ForEach-Object { $_.'ホスト名' }) -join ',') 'AP01,AP01,AP02,AP02,DB01,DB01'
+    Assert-Equal '縦に積む: 元の列はそのまま' $(if ($mDisks.Count -gt 0) { Get-RowText $mDisks[0] (@('ホスト名') + $Columns['disks.csv']) } else { '' }) 'AP01|0|Disk Zero|100.0|107,374,182,400|GPT|NVMe|オンライン'
+    Assert-Equal '縦に積む: 値は ="..." のまま写す' (Test-Contains (@(Get-RawLines $m 'routes.csv') -join "`n") '"AP01","=""0.0.0.0/0""","=""192.168.10.1""","Ethernet0","0"') 'True'
+
+    $mSkips = @(Read-Result $m 'skipped.csv' | ForEach-Object { '{0}|{1}|{2}|{3}' -f (Get-Clean $_.'ホスト名'), $_.'理由', $_.'項目', (Get-Clean $_.'詳細') })
+    Assert-Equal '並べる: skipped.csv（各サーバーの取れなかった項目と、読めなかった一覧）' (@($mSkips | Where-Object { -not $_.Contains('|結果のフォルダ|') }) -join ' / ') 'DB01|その他のエラー|電源プラン|powercfg が失敗しました（終了コード 5）: Access is denied. / DB01|権限なし|サービス|ZUnread: スタートアップ・実行ユーザーを読めません（サービスの設定を読む権限がありません） / DB01|対象外|ローカルユーザー|ドメインコントローラーには、ローカルユーザーとローカルグループがありません / DB01|読めない|共有フォルダ|shares.csv がありません'
+    Assert-Equal '並べる: skipped.csv（使わなかったフォルダ）' (@($mSkips | Where-Object { $_.Contains('|結果のフォルダ|') } | Sort-Object) -join ' / ') ('|読めない|結果のフォルダ|{0}（parameters.csv の形が違います。Excel で上書き保存したものは読めません） / AP01|使わなかった|結果のフォルダ|{1}（同じサーバーの新しい結果があるため）' -f $broken, $oldAp01)
+
+    Write-Section '並べた結果の画面（-Merge）'
+    Assert-Equal '画面: 1 行目' $m.Lines[0] 'パラメータシート出力 (Get-ServerInventory 1.1.0)'
+    Assert-Equal '画面: 2 行目' ([regex]::IsMatch($m.Lines[1], '^結果を並べます   \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$')) 'True'
+    Assert-Equal '画面: 並べた結果' (Get-LinesAt $m.Lines '■ 並べた結果（3 台）' 5) '■ 並べた結果（3 台） /  ホスト名  実行日時             管理者  版 /  AP01      2026-12-10 21:30:00  はい    1.1.0 /  AP02      2026-12-10 21:35:12  はい    1.1.0 /  DB01      2026-12-10 21:40:03  いいえ  1.0.1'
+    $screenBlocks = @(
+        , @(' OS / ビルド', '   AP01  26100.2033', '   AP02  26100.2034', '   DB01  26100')
+        , @(' OS / バージョン', '   AP01, AP02  24H2', '   DB01        （空欄）')
+        , @(' メモリ / スロット DIMM1 (2)', '   AP01, DB01  4.0 GB、2,666 MHz', '   AP02        （なし）')
+        , @(' UAC / 通知のレベル', '   AP01, AP02  既定（デスクトップを暗転しない）', '   DB01        （空欄: UAC が無効です）')
+        , @(' 時刻同期 / 種類', '   AP01, AP02  NTP', '   DB01        同期しない（NoSync）')
+        , @(' 電源 / 電源プラン', '   AP01  High performance', '   AP02  Balanced', '   DB01  （取れませんでした）')
+    )
+    foreach ($block in $screenBlocks) { Assert-Equal ('画面: ' + $block[0].Trim()) (Get-LinesAt $m.Lines $block[0] $block.Count) ($block -join ' / ') }
+    # 違いの判定をしない項目、取れなかった値だけが違う項目、備考だけが違う項目は出さない
+    foreach ($label in ' コンピューター / ホスト名', ' コンピューター / シリアル番号', ' CPU / 最大クロック', ' Windows Update / WSUS サーバー', ' OS / タイムゾーン') {
+        Assert-Equal ('画面: 出さない' + $label) ([array]::IndexOf($m.Lines, $label)) '-1'
+    }
+    $diffRows = @(Read-Result $m 'parameters.csv' | Where-Object { $_.'違い' -eq 'あり' } | ForEach-Object { '{0} / {1}' -f $_.'分類', (Get-Clean $_.'項目') })
+    $from = [array]::IndexOf($m.Lines, '■ サーバーによって違う項目')
+    $to   = [array]::IndexOf($m.Lines, '■ 一覧')
+    $diffLabels = @(if ($from -ge 0 -and $to -gt $from) { for ($i = $from + 1; $i -lt $to; $i++) { if ($m.Lines[$i] -match '^ \S') { $m.Lines[$i].Substring(1) } } })
+    Assert-Equal '画面: 違う項目は parameters.csv の「あり」の行と同じ' ($diffLabels -join ',') ($diffRows -join ',')
+    Assert-Equal '画面: 一覧の表' (Get-ListTable $m.Lines) 'ディスク=6/-;ボリューム=15/-;ネットワーク=9/-;静的ルート=6/-;役割と機能=2/0;インストール済みソフト=3/3;更新プログラム=4/1;サービス=10/8;ローカルユーザー=2/1;ローカルグループ=2/0;共有フォルダ=6/1'
+    $tailExpect = @(
+        '※ 管理者でなく実行した結果があります（DB01）。取れる情報の違いが、違いとして出ることがあります'
+        '※ 取れなかった項目が 3 件あります（skipped.csv を確認してください）'
+        '※ 使わなかったフォルダが 2 個あります'
+    )
+    Assert-Equal '画面: 注意の行' (Get-LinesAt $m.Lines $tailExpect[0] 3) ($tailExpect -join ' / ')
+    foreach ($line in ('   {0}（parameters.csv の形が違います。Excel で上書き保存したものは読めません）' -f $broken), ('   {0}（同じサーバーの新しい結果があるため）' -f $oldAp01)) {
+        Assert-Equal ('画面: 使わなかったフォルダ ' + $line.Trim()) ([array]::IndexOf($m.Lines, $line) -gt 0) 'True'
+    }
+    Assert-Equal '画面: 最後は所要と保存先' ('{0}/{1}' -f $m.Lines[-3].StartsWith('所要 '), $m.Lines[-2]) ('True/保存先: ' + $m.Dir)
+    Assert-Equal '画面と summary.txt は同じ内容' ('{0}/{1}' -f (Test-Contains $m.Log '■ 並べた結果（3 台）'), (Test-Contains $m.Log ('保存先: ' + $m.Dir))) 'True/True'
+
+    $mNoSave = Invoke-Merge $inv @('-NoSave')
+    Assert-Equal '-Merge -NoSave: 終了コード' $mNoSave.Code '0'
+    Assert-Equal '-Merge -NoSave: 理由の一覧を画面に出す' ('{0}/{1}/{2}' -f (Test-Contains $mNoSave.Log '※ 取れなかった項目が 3 件あります（下の一覧を確認してください）'), (Test-Contains $mNoSave.Log '■ 取れなかったもの'), (Test-Contains $mNoSave.Log 'shares.csv がありません')) 'True/True/True'
+    Assert-Equal '-Merge -NoSave: 保存先の行を出さない' (Test-Contains $mNoSave.Log '保存先:') 'False'
+
+    # レビューの指摘: 結果の CSV を Excel で開いたままだと、そのサーバーを読めなかった（Excel は書き込みの権限で開き、読み取りだけを共有する）
+    $locks = @(foreach ($file in "$ap01\summary.txt", "$ap01\parameters.csv", "$db01\services.csv") { [IO.File]::Open($file, 'Open', 'ReadWrite', 'Read') })
+    try { $locked = Invoke-Merge $inv @('-NoSave') } finally { foreach ($lock in $locks) { $lock.Dispose() } }
+    Assert-Equal 'Excel で開いたままの結果も読む' ('{0}/{1}/{2}' -f $locked.Code, (Test-Contains $locked.Log '■ 並べた結果（3 台）'), ([regex]::IsMatch($locked.Log, '(summary\.txt|\.csv) を読めません'))) '0/True/False'
+
+    Write-Section '並べる結果の指定（-Merge）'
+    # カンマで区切った指定は、指定した順に並べる
+    $order = Invoke-Merge "$db01,$ap01"
+    Assert-Equal 'カンマ区切りは指定した順' ('{0}/{1}' -f $order.Code, @(Get-RawLines $order 'parameters.csv')[0]) '0/"分類","項目","違い","DB01","AP01","備考"'
+    # レビューの指摘: 親のフォルダと、その中の結果のフォルダを両方指定すると、止まっていた
+    $parentChild = Invoke-Merge "$inv,$ap02" @('-NoSave')
+    $at01 = $parentChild.Log.IndexOf(' AP01      2026-12-10', [StringComparison]::Ordinal)
+    $at02 = $parentChild.Log.IndexOf(' AP02      2026-12-10', [StringComparison]::Ordinal)
+    $atDb = $parentChild.Log.IndexOf(' DB01      2026-12-10', [StringComparison]::Ordinal)
+    Assert-Equal '親のフォルダと、その中の結果のフォルダを両方指定' ('{0}/{1}/{2}' -f $parentChild.Code, (Test-Contains $parentChild.Log '■ 並べた結果（3 台）'), ($at01 -ge 0 -and $at01 -lt $at02 -and $at02 -lt $atDb)) '0/True/True'
+    # レビューの指摘: 最後に ' のある名前のフォルダを読めなかった。日本語・スペース・[ ] も含める
+    $odd = Join-Path $mergeRoot "結果 [東京] q'"
+    Copy-ResultFolder $ap01 "$odd\a"
+    Copy-ResultFolder $ap02 "$odd\b"
+    $oddRun = Invoke-Merge $odd @('-OutputFolder', "$odd\出力")
+    Assert-Equal '日本語・スペース・[ ]・最後に '' のあるフォルダ' ('{0}/{1}/{2}' -f $oddRun.Code, (Test-Contains $oddRun.Summary '■ 並べた結果（2 台）'), (Test-Contains $oddRun.Log ('保存先: {0}\出力\ServerInventoryMerged_' -f $odd))) '0/True/True'
+    # 全体が 1 つのフォルダとして存在するときは、カンマで区切らない
+    $comma = Join-Path $mergeRoot '東京,大阪'
+    Copy-ResultFolder $ap01 "$comma\a"
+    Copy-ResultFolder $ap02 "$comma\b"
+    $commaRun = Invoke-Merge $comma @('-NoSave')
+    Assert-Equal 'カンマを含む名前のフォルダ' ('{0}/{1}' -f $commaRun.Code, (Test-Contains $commaRun.Log '■ 並べた結果（2 台）')) '0/True'
+    # レビューの指摘: \\?\ 付きの保存先が、5.1 の Join-Path の英語のエラーになっていた（集めるときも）
+    $qOut = Join-Path $mergeRoot 'out_q'
+    $qRun = Invoke-Merge ('\\?\' + $inv) @('-OutputFolder', ('\\?\' + $qOut))
+    Assert-Equal '\\?\ 付きの -Merge と -OutputFolder' ('{0}/{1}/{2}/{3}' -f $qRun.Code, @(Get-ChildItem -LiteralPath $qOut -Directory -ErrorAction SilentlyContinue).Count, (Test-Contains $qRun.Log ('保存先: {0}\ServerInventoryMerged_' -f $qOut)), (Test-Contains $qRun.Log '\\?\')) '0/1/True/False'
+    $qCollectOut = Join-Path $mergeRoot 'out_q_collect'
+    $qCollect = Invoke-Fake @{ OutputFolder = ('\\?\' + $qCollectOut) } 'a'
+    Assert-Equal '\\?\ 付きの -OutputFolder（集めるとき）' ('{0}/{1}/{2}' -f $qCollect.Code, @(Get-ChildItem -LiteralPath $qCollectOut -Directory -ErrorAction SilentlyContinue).Count, (Test-Contains $qCollect.Log ('保存先: {0}\ServerInventory_' -f $qCollectOut))) '0/1/True'
+    # 260 文字を超える -Merge と保存先
+    $longInv = "$mergeRoot\long\" + (('d' * 50 + '\') * 5) + 'inv'
+    Copy-ResultFolder $ap01 "$longInv\a"
+    Copy-ResultFolder $ap02 "$longInv\b"
+    $longMergeOut = "$mergeRoot\long\" + (('e' * 50 + '\') * 5) + 'out'
+    $longRun = Invoke-Merge $longInv @('-OutputFolder', $longMergeOut)
+    $longMerged = @()
+    if ([IO.Directory]::Exists('\\?\' + $longMergeOut)) { $longMerged = @([IO.Directory]::GetDirectories('\\?\' + $longMergeOut, 'ServerInventoryMerged_*')) }
+    Assert-Equal '260 文字を超える -Merge と保存先' ('{0}/{1}/{2}' -f $longRun.Code, $longMerged.Count, (Test-Contains $longRun.Log '■ 並べた結果（2 台）')) '0/1/True'
+    if ($longMerged.Count -gt 0) { Assert-Equal '260 文字を超える保存先: 15 個のファイル' (@([IO.Directory]::GetFiles($longMerged[0])).Count) '15' }
+    # 保存先を指定しないときは、スクリプトのフォルダ
+    [void](& $Exe -NoProfile -ExecutionPolicy Bypass -File $tool -Merge "$ap01,$ap02" 2>&1 | Out-String)
+    Assert-Equal '-Merge の既定の保存先はスクリプトのフォルダ' ('{0}/{1}' -f $LASTEXITCODE, @(Get-ChildItem -LiteralPath (Split-Path $tool) -Directory -Filter 'ServerInventoryMerged_*').Count) '0/1'
+
+    Write-Section '同じサーバー・同じホスト名（-Merge）'
+    # ホスト名が同じで完全修飾ドメイン名が違うサーバーは、見出しを完全修飾ドメイン名にする。
+    # 同じサーバーの古い結果が後ろ（ホスト名が同じなので、フォルダの名前の順）にあっても、新しい結果を使う
+    $dup = Join-Path $mergeRoot 'dup'
+    [void](New-InventoryCopy $a.Dir "$dup\a-corp" 'SV01' 'sv01.corp.example.local' '2026-12-10 10:00:00')
+    [void](New-InventoryCopy $a.Dir "$dup\b-branch" 'SV01' 'sv01.branch.example.local' '2026-12-10 10:00:00')
+    [void](New-InventoryCopy $a.Dir "$dup\c-corp-old" 'SV01' 'SV01.Corp.Example.Local' '2026-12-01 10:00:00' -Edits @{ 'parameters.csv' = { param([string[]]$Lines) Set-ParamLine $Lines 'OS' 'ビルド' '="1.0"' } })
+    $dupRun = Invoke-Merge $dup
+    Assert-Equal '同じホスト名: 見出しは完全修飾ドメイン名' ('{0}/{1}' -f $dupRun.Code, @(Get-RawLines $dupRun 'parameters.csv')[0]) '0/"分類","項目","違い","sv01.corp.example.local","sv01.branch.example.local","備考"'
+    Assert-Equal '同じサーバーの古い結果が後ろにあっても、新しい結果を使う' (Get-MergedParam $dupRun 'OS' 'ビルド' @('sv01.corp.example.local', 'sv01.branch.example.local')) '|26100.2033|26100.2033|'
+    Assert-Equal '同じサーバーの古い結果: 使わなかったフォルダ' ([array]::IndexOf($dupRun.Lines, ('   {0}\c-corp-old（同じサーバーの新しい結果があるため）' -f $dup)) -gt 0) 'True'
+    Assert-Equal '同じホスト名: 画面の表も完全修飾ドメイン名' (Get-LinesAt $dupRun.Lines '■ 並べた結果（2 台）' 2) '■ 並べた結果（2 台） /  ホスト名                   実行日時             管理者  版'
+
+    # レビューの指摘: 同じフォルダに毎回保存していると、古い結果が多くなる。画面の「使わなかったフォルダ」は 20 個まで（「つ」でなく「個」）。
+    # 古い結果は、一覧の CSV まで読まない（400 個で 27.7 秒かかっていた）
+    $many = Join-Path $mergeRoot 'many'
+    Copy-ResultFolder $ap01 "$many\ServerInventory_AP01_20261210_213000"
+    Copy-ResultFolder $ap02 "$many\ServerInventory_AP02_20261210_213512"
+    for ($day = 1; $day -le 23; $day++) {
+        [void](New-InventoryCopy $a.Dir ("$many\ServerInventory_AP01_202611{0:D2}_100000" -f $day) 'AP01' 'ap01.corp.example.local' ('2026-11-{0:D2} 10:00:00' -f $day))
+    }
+    $manyRun = Invoke-Merge $many
+    $manyExpect = @('※ 使わなかったフォルダが 23 個あります') + @(for ($day = 1; $day -le 20; $day++) { '   {0}\ServerInventory_AP01_202611{1:D2}_100000（同じサーバーの新しい結果があるため）' -f $many, $day }) + @('   （ほか 3 個は skipped.csv を確認してください）')
+    Assert-Equal '古い結果が多い: 画面は 20 個まで' ('{0}/{1}' -f $manyRun.Code, (Get-LinesAt $manyRun.Lines $manyExpect[0] $manyExpect.Count)) ('0/' + ($manyExpect -join ' / '))
+    Assert-Equal '古い結果が多い: skipped.csv にはすべて' @(Read-Result $manyRun 'skipped.csv' | Where-Object { $_.'理由' -eq '使わなかった' }).Count '23'
+    $manyNoSave = Invoke-Merge $many @('-NoSave')
+    Assert-Equal '古い結果が多い: -NoSave はすべて出す' ('{0}/{1}/{2}' -f $manyNoSave.Code, ([regex]::Matches($manyNoSave.Log, '（同じサーバーの新しい結果があるため）').Count), (Test-Contains $manyNoSave.Log 'ほか 3 個')) '0/23/False'
+    $readLog = Join-Path $workRoot 'readlog.txt'
+    $readTool = New-PatchedTool 'readlog' @(, @('    $name = [IO.Path]::GetFileName($FilePath)', ('    $name = [IO.Path]::GetFileName($FilePath)' + "`r`n" + '    [IO.File]::AppendAllText($env:GSI_READLOG, $FilePath + [Environment]::NewLine)')))
+    [Environment]::SetEnvironmentVariable('GSI_READLOG', $readLog)
+    try { $readRun = Invoke-Merge $many @('-NoSave') $readTool } finally { [Environment]::SetEnvironmentVariable('GSI_READLOG', $null) }
+    $reads = @(if ([IO.File]::Exists($readLog)) { [IO.File]::ReadAllLines($readLog) })
+    $oldReads = @($reads | Where-Object { $_ -match '\\ServerInventory_AP01_202611\d\d_100000\\' })
+    Assert-Equal '古い結果は parameters.csv だけを読む' ('{0}/{1}/{2}' -f $readRun.Code, @($oldReads | Where-Object { -not $_.EndsWith('\parameters.csv') }).Count, $oldReads.Count) '0/0/23'
+    Assert-Equal '使う結果は一覧も読む' @($reads | Where-Object { $_.EndsWith('\services.csv') }).Count '2'
+
+    Write-Section '違う値が多いとき（-Merge）'
+    # 8 台。ビルドは SERVER01～06 で 6 通り、SERVER07 は取れない、SERVER08 は行がない。実装メモリは SERVER08 だけが違う。
+    # SERVER07 の disks.csv は列が 1 つ多く（後の版で列が増えても、見出しの名前で読む）、SERVER08 の services.csv は見出しが違う
+    $groups = Join-Path $mergeRoot 'groups'
+    for ($n = 1; $n -le 8; $n++) {
+        $name = 'SERVER{0:D2}' -f $n
+        $dir = New-InventoryCopy $a.Dir "$groups\$name" $name ('{0}.corp' -f $name.ToLowerInvariant()) '2026-12-10 10:00:00'
+        if ($n -le 6) {
+            Edit-ResultFile "$dir\parameters.csv" { param([string[]]$Lines) Set-ParamLine $Lines 'OS' 'ビルド' ('="1.{0}"' -f $n) }
+        } elseif ($n -eq 7) {
+            Edit-ResultFile "$dir\parameters.csv" { param([string[]]$Lines) Set-ParamLine $Lines 'OS' 'ビルド' '' '取れませんでした（権限なし）' }
+            Edit-ResultFile "$dir\disks.csv" {
+                param([string[]]$Lines)
+                for ($i = 0; $i -lt $Lines.Count; $i++) {
+                    $cut = $Lines[$i].IndexOf('",', [StringComparison]::Ordinal) + 2
+                    $Lines[$i].Substring(0, $cut) + $(if ($i -eq 0) { '"将来の列",' } else { '"x",' }) + $Lines[$i].Substring($cut)
+                }
+            }
+        } else {
+            Edit-ResultFile "$dir\parameters.csv" { param([string[]]$Lines) $Lines = Set-ParamLine $Lines 'OS' 'ビルド' $null; Set-ParamLine $Lines 'メモリ' '実装メモリ' '16.0 GB' }
+            Edit-ResultFile "$dir\services.csv" { param([string[]]$Lines) $Lines[0] = $Lines[0].Replace('"スタートアップ"', '"開始"'); $Lines }
+        }
+    }
+    $g = Invoke-Merge $groups
+    Assert-Equal '8 台: 終了コード' $g.Code '0'
+    # レビューの指摘: 値が 5 通りを超えると「（なし）」が隠れていた。「ほか N 通り」は、値の行のすぐ後ろ（「（なし）」の前）に出す
+    $buildBlock = @(' OS / ビルド') + @(for ($n = 1; $n -le 5; $n++) { '   SERVER0{0}  1.{0}' -f $n }) + @('   （ほか 1 通り。parameters.csv を確認してください）', '   SERVER08  （なし）', '   SERVER07  （取れませんでした）')
+    Assert-Equal '8 台: 値が 5 通りを超える' (Get-LinesAt $g.Lines $buildBlock[0] $buildBlock.Count) ($buildBlock -join ' / ')
+    # サーバーの名前は、半角 30 文字分を超える分を「ほか N 台」にまとめる
+    $memoryBlock = @(' メモリ / 実装メモリ', '   SERVER01, SERVER02 ほか 5 台  20.0 GB', ('   {0}  16.0 GB' -f 'SERVER08'.PadRight(28)))
+    Assert-Equal '8 台: サーバーの名前は「ほか N 台」' (Get-LinesAt $g.Lines $memoryBlock[0] $memoryBlock.Count) ($memoryBlock -join ' / ')
+    $gDisks = @(Read-Result $g 'disks.csv')
+    $disksOf = { param($HostName) (@($gDisks | Where-Object { $_.'ホスト名' -eq $HostName } | ForEach-Object { Get-RowText $_ $Columns['disks.csv'] }) -join ' / ') }
+    Assert-Equal '8 台: 列の増えた CSV も見出しの名前で読む' ('{0}/{1}' -f (& $disksOf 'SERVER07'), (Test-Contains (@(Get-RawLines $g 'disks.csv') -join "`n") '将来の列')) ((& $disksOf 'SERVER01') + '/False')
+    Assert-Equal '8 台: 見出しの違う一覧は、そのサーバーだけ -' (@(Read-Result $g 'services.csv' | ForEach-Object { $_.'SERVER08' } | Sort-Object -Unique) -join ',') '-'
+    Assert-Equal '8 台: 見出しの違う一覧を skipped.csv に残す' ((@(Read-Result $g 'skipped.csv') | ForEach-Object { '{0}|{1}|{2}|{3}' -f (Get-Clean $_.'ホスト名'), $_.'理由', $_.'項目', (Get-Clean $_.'詳細') }) -join ' / ') 'SERVER08|読めない|サービス|services.csv の見出しが違います。「スタートアップ」の列がありません'
+    Assert-Equal '8 台: 画面の注意（全員管理者なので、管理者の注意は出さない）' ('{0}/{1}' -f (Test-Contains $g.Summary '※ 取れなかった項目が 1 件あります（skipped.csv を確認してください）'), (Test-Contains $g.Summary '※ 管理者でなく')) 'True/False'
+
+    # 前の版（1.0.0 と 1.0.1）で保存した結果も読む。git から前の版を取り出し、同じ偽の環境で集めて並べる（同じ環境なので、違いは出ない）
+    Write-Section '前の版の結果（-Merge）'
+    $versionFiles = [ordered]@{}
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        foreach ($version in '1.0.0', '1.0.1') {
+            $file = Join-Path $workRoot "v$version.ps1"
+            & cmd.exe /c ('git -C "{0}" show "Get-ServerInventory-v{1}:tools/Get-ServerInventory/Get-ServerInventory.ps1" > "{2}" 2> nul' -f $repoRoot, $version, $file)
+            if ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($file) -and (Get-Item -LiteralPath $file).Length -gt 0) { $versionFiles[$version] = $file }
+        }
+    }
+    if ($versionFiles.Count -eq 2) {
+        $verDir = Join-Path $mergeRoot 'versions'
+        [void](New-InventoryCopy $a.Dir "$verDir\new" 'NEW110' 'new110.corp' '2026-12-10 10:00:00')
+        foreach ($version in $versionFiles.Keys) {
+            $oldRun = Invoke-Fake @{} 'a' @{} (New-PatchedTool ('v' + $version) $fakePairs $versionFiles[$version])
+            Assert-Equal ($version + ' で集めた') ('{0}/{1}' -f $oldRun.Code, ([regex]::Match([string]$oldRun.Summary, '\(Get-ServerInventory ([0-9.]+)\)').Groups[1].Value)) ('0/' + $version)
+            [void](New-InventoryCopy $oldRun.Dir ("$verDir\v$version") ('OLD' + $version.Replace('.', '')) ('old{0}.corp' -f $version.Replace('.', '')) '2026-12-10 10:00:00' 'はい' '')
+        }
+        $verRun = Invoke-Merge $verDir
+        Assert-Equal '前の版の結果: 版' ('{0}/{1}' -f $verRun.Code, (@(Read-Result $verRun 'servers.csv' | ForEach-Object { '{0}={1}' -f $_.'ホスト名', (Get-Clean $_.'版') }) -join ',')) '0/NEW110=1.1.0,OLD100=1.0.0,OLD101=1.0.1'
+        Assert-Equal '前の版の結果: 違う項目はない' (Get-LinesAt $verRun.Lines '■ サーバーによって違う項目' 2) '■ サーバーによって違う項目 /     （ありません）'
+        Assert-Equal '前の版の結果: 違いのある行はない' (Get-ListTable $verRun.Lines) 'ディスク=6/-;ボリューム=15/-;ネットワーク=9/-;静的ルート=6/-;役割と機能=2/0;インストール済みソフト=2/0;更新プログラム=4/0;サービス=4/0;ローカルユーザー=2/0;ローカルグループ=2/0;共有フォルダ=6/0'
+    } else {
+        Write-Skip '前の版の結果' 'git か、前の版のタグがないため'
+    }
+
+    Write-Section '並べる前に止まるとき（-Merge）'
+    $stopCases = @(
+        , @('フォルダがない', "$mergeRoot\nothing", ('-Merge のフォルダを開けません: {0}\nothing（フォルダが見つかりません）' -f $mergeRoot))
+        , @('結果がない', "$inv\memo", ('Get-ServerInventory の結果が見つかりません: {0}\memo（結果のフォルダか、結果のフォルダを入れたフォルダを指定してください）' -f $inv))
+        , @('指定の 1 つに結果がない', "$inv,$inv\memo", ('Get-ServerInventory の結果が見つかりません: {0}\memo' -f $inv))
+        , @('1 台だけ', $ap01, '並べるには、2 台以上の結果が要ります（読めた結果: 1 台）')
+        , @('同じサーバーの結果だけ', "$ap01,$oldAp01", @('並べるには、2 台以上の結果が要ります（読めた結果: 1 台）', '※ 使わなかったフォルダが 1 個あります', ('   {0}（同じサーバーの新しい結果があるため）' -f $oldAp01)))
+        , @('並べた結果のフォルダを指定', "$mergedDir,$ap01", @('並べるには、2 台以上の結果が要ります（読めた結果: 1 台）', ('   {0}（並べた結果のフォルダです。各サーバーの結果のフォルダを指定してください）' -f $mergedDir)))
+        , @('値が空', ',', '-Merge には、並べる結果のフォルダを指定してください')
+        , @('-NoSave と -OutputFolder', $inv, '-NoSave のときは、-OutputFolder は指定できません')
+    )
+    $caseNumber = 0
+    foreach ($case in $stopCases) {
+        $caseNumber++
+        $stopOut = Join-Path $mergeRoot ('stop_{0}' -f $caseNumber)
+        $more = @('-OutputFolder', $stopOut)
+        if ($case[0] -eq '-NoSave と -OutputFolder') { $more = @('-NoSave') + $more }
+        $run = Invoke-Merge $case[1] $more
+        $missing = @(foreach ($part in @($case[2])) { if (-not (Test-Contains $run.Log $part)) { $part } })
+        Assert-Equal ('止まる: ' + $case[0]) ('{0}/{1}/{2}' -f $run.Code, ($missing -join ' / '), @(Get-ChildItem -LiteralPath $stopOut -Directory -ErrorAction SilentlyContinue).Count) '1//0'
+    }
+    Write-Text "$mergeRoot\notdir" 'x'
+    $notDirRun = Invoke-Merge $inv @('-OutputFolder', "$mergeRoot\notdir")
+    Assert-Equal '-Merge で保存先に書き込めない' ('{0}/{1}/{2}' -f $notDirRun.Code, (Test-Contains $notDirRun.Log ('保存先に書き込めません: {0}\notdir' -f $mergeRoot)), (Test-Contains $notDirRun.Log '■ 並べた結果')) '1/True/False'
+    # コマンドプロンプトで、途中の引数が "...\" だと、後ろの引数まで巻き込む。最後の引数なら、引用符を外して普通に動く
+    $mergeCmd = "$workRoot\merge_quote.cmd"
+    Write-Text $mergeCmd ("@echo off`r`nchcp 65001 > nul`r`n{0} -NoProfile -ExecutionPolicy Bypass -File ""{1}"" -Merge ""{2}\"" -NoSave ""a b""`r`nexit /b %ERRORLEVEL%`r`n" -f $Exe, $tool, $inv)
+    $mergeQuote = ConvertTo-FlatText (& cmd.exe /c $mergeCmd 2>&1 | Out-String)
+    Assert-Equal '-Merge の \" の後ろに空白を含む値: ヒント' ('{0}/{1}' -f $LASTEXITCODE, (Test-Contains $mergeQuote '-Merge の値に引用符（"）が残っています')) '1/True'
+    $cmdOut = Join-Path $mergeRoot 'out_cmd'
+    Write-Text $mergeCmd ("@echo off`r`nchcp 65001 > nul`r`n{0} -NoProfile -ExecutionPolicy Bypass -File ""{1}"" -OutputFolder ""{2}"" -Merge ""{3}\""`r`nexit /b %ERRORLEVEL%`r`n" -f $Exe, $tool, $cmdOut, $inv)
+    [void](& cmd.exe /c $mergeCmd 2>&1 | Out-String)
+    Assert-Equal '-Merge の最後の \" は外す' ('{0}/{1}' -f $LASTEXITCODE, @(Get-ChildItem -LiteralPath $cmdOut -Directory -ErrorAction SilentlyContinue).Count) '0/1'
+
+    Write-Section '並べた後の保存の失敗と想定外のエラー（-Merge）'
+    $mergeSaveFail = New-PatchedTool 'merge_savefail' @(, @("                Save-Csv (ConvertTo-LongPath (Join-FilePath `$runDir 'skipped.csv')) (@('ホスト名') + `$SkipColumns) `$skipRows", "                throw 'disk full'"))
+    $msf = Invoke-Merge $inv @() $mergeSaveFail
+    Assert-Equal '-Merge で保存できない: 警告と終了コード' ('{0}/{1}' -f $msf.Code, (Test-Contains $msf.Log '結果を保存できませんでした: disk full')) '1/True'
+    Assert-Equal '-Merge で保存できない: 作ったフォルダを消す' ([string]$msf.Dir) ''
+    Assert-Equal '-Merge で保存できない: 理由と使わなかったフォルダを画面に出す' ('{0}/{1}/{2}' -f (Test-Contains $msf.Log '■ 取れなかったもの'), (Test-Contains $msf.Log '下の一覧を確認してください'), (Test-Contains $msf.Log ('{0}（同じサーバーの新しい結果があるため）' -f $oldAp01))) 'True/True/True'
+    $mergeCrash = New-PatchedTool 'merge_crash' @(, @('        $screen = Get-MergeScreenLines $servers $paramResult.Diffs $mergedLists', "        throw 'unexpected'"))
+    $mc = Invoke-Merge $inv @() $mergeCrash
+    Assert-Equal '-Merge で想定外のエラー' ('{0}/{1}/{2}' -f ($mc.Code -ne 0), (Test-Contains $mc.Log 'エラーで止まりました。結果は保存していません。'), [string]$mc.Dir) 'True/True/'
+
+    #endregion
+
     #region 小さな処理
 
     Write-Section '小さな処理（ツールの関数をそのまま呼ぶ）'
@@ -1043,9 +1529,10 @@ function New-Product($Status, $Channel, $Grace) { [pscustomobject]@{ LicenseStat
     $slowTool = New-PatchedTool 'slow' @(, @('    foreach ($unit in $ParamUnits) { Invoke-ParamUnit $unit }', "    Start-Sleep -Seconds 60`r`n    foreach (`$unit in `$ParamUnits) { Invoke-ParamUnit `$unit }"))
     $stopFile = "$workRoot\stop.ps1"
     Write-Script $stopFile (@(
-        'param($Tool, $OutRoot)'
+        'param($Tool, $OutRoot, $Merge)'
         '$ps = [powershell]::Create()'
         '[void]$ps.AddCommand($Tool).AddParameter(''OutputFolder'', $OutRoot)'
+        'if ($Merge) { [void]$ps.AddParameter(''Merge'', $Merge) }'
         '$handle = $ps.BeginInvoke()'
         'Start-Sleep -Milliseconds 3000'
         '''RUNNING='' + (-not $handle.IsCompleted)'
@@ -1070,6 +1557,25 @@ function New-Product($Status, $Channel, $Grace) { [pscustomobject]@{ LicenseStat
         Assert-Equal '中断のメッセージ' $stopResult['MESSAGE'] '中断しました。結果は保存していません。'
     } else {
         Write-Skip 'Ctrl+C で中断' 'Stop() が効かなかったため（5 回試した）'
+    }
+
+    # -Merge も、保存先を作った後（一覧を読む前）に長く待つコピーで止める
+    $slowMerge = New-PatchedTool 'slow_merge' @(, @('        # 使う結果の一覧を読む', "        Start-Sleep -Seconds 60"))
+    $stopped = $false
+    for ($try = 1; $try -le 5 -and -not $stopped; $try++) {
+        $stopResult = @{}
+        & $Exe -NoProfile -ExecutionPolicy Bypass -File $stopFile -Tool $slowMerge -OutRoot ("$workRoot\out_ctrlc_merge_{0}" -f $try) -Merge "$ap01,$ap02" 2>&1 | ForEach-Object {
+            $line = "$_"
+            $eq = $line.IndexOf('=')
+            if ($eq -gt 0) { $stopResult[$line.Substring(0, $eq)] = $line.Substring($eq + 1) }
+        }
+        if ($stopResult['RUNNING'] -eq 'True' -and $stopResult['AFTER'] -eq '0') { $stopped = $true }
+    }
+    if ($stopped) {
+        Assert-Equal '-Merge: 止める前は保存先を作ってある・止めた後は残らない' ('{0}/{1}' -f $stopResult['BEFORE'], $stopResult['AFTER']) '1/0'
+        Assert-Equal '-Merge: 中断のメッセージ' $stopResult['MESSAGE'] '中断しました。結果は保存していません。'
+    } else {
+        Write-Skip '-Merge: Ctrl+C で中断' 'Stop() が効かなかったため（5 回試した）'
     }
 
     #endregion
