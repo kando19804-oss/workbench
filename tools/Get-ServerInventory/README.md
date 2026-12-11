@@ -382,7 +382,6 @@ CSV は BOM 付き UTF-8 で保存するため、Excel でダブルクリック�
 ※ 管理者でなく実行した結果があります（DB01）。取れる情報の違いが、違いとして出ることがあります
 ※ 使わなかったフォルダが 1 つあります
    \\fileserver\inventory\ServerInventory_AP01_20261209_100000（同じサーバーの新しい結果があるため）
-
 所要 1.2秒
 保存先: C:\tools\ServerInventoryMerged_20261211_100000
 ```

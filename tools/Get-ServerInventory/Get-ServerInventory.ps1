@@ -10,6 +10,9 @@
     読み取りだけを行い、サーバーの設定を変更することはありません。
     プロダクトキー、パスワード、環境変数の値、サービスの実行ファイルと引数は取りません。
 
+    -Merge を指定すると、この PC の情報は集めず、複数のサーバーで保存した結果を読んで、
+    サーバーを列にした 1 つの表に並べます。サーバーによって値が違う行には「違い」の列に印を付けます。
+
     起動方法:
         powershell -ExecutionPolicy Bypass -File .\Get-ServerInventory.ps1
 
@@ -18,6 +21,11 @@
 
 .PARAMETER NoSave
     結果を保存せず、画面表示だけにします。-OutputFolder と一緒には使えません。
+
+.PARAMETER Merge
+    並べる結果。結果のフォルダ（ServerInventory_…）か、結果のフォルダを入れたフォルダを指定します。
+    複数指定するときは、"D:\inventory\東京,D:\inventory\大阪" のようにカンマで区切って 1 つの文字列にします。
+    指定した文字列全体が 1 つのフォルダとして存在するときは、カンマを含む名前のフォルダとして扱います。
 
 .PARAMETER _UnknownArgument
     指定しません。どのパラメーターにも当たらない引数（パラメーターの名前の書き間違いなど）を受け取り、
@@ -38,8 +46,13 @@
 
     結果を保存せず、画面表示だけにします。
 
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\Get-ServerInventory.ps1 -Merge \\fileserver\inventory
+
+    共有フォルダに保存した、複数のサーバーの結果を並べます。
+
 .NOTES
-    Get-ServerInventory 1.0.1
+    Get-ServerInventory 1.1.0
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -53,6 +66,8 @@ param(
     [string]$OutputFolder,
 
     [switch]$NoSave,
+
+    [string]$Merge,
 
     # どのパラメーターにも当たらない引数を受け取る（案内を出して止めるため。指定しない）
     [Parameter(ValueFromRemainingArguments = $true, DontShow = $true)]
@@ -68,7 +83,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.1'
+$ScriptVersion = '1.1.0'
 $ToolName      = 'Get-ServerInventory'
 $ToolTitle     = 'パラメータシート出力'
 $CellWidth     = 30       # 画面の表の IP アドレスや DNS サーバーの幅（半角の文字数）。超える分は「ほか N 件」にまとめる。3 列あるので、120 桁に収まるように 30 にする
@@ -287,16 +302,16 @@ function Format-Pairs($Pairs) {
 }
 
 # 画面の表に出す値の一覧。数が多いと表の列がすべての行で広がって折り返されるので、幅を超える分は「ほか N 件」にまとめる。
-# 最初の 1 つは必ず出す。すべての値は CSV に書く
-function Format-ListCell($Values) {
+# 最初の 1 つは必ず出す。すべての値は CSV に書く。-Merge の画面では、サーバーの名前を「ほか N 台」にまとめるのにも使う
+function Format-ListCell($Values, [string]$Unit = '件') {
     $list = @(foreach ($value in @($Values)) { if ([string]$value -ne '') { [string]$value } })
     if ($list.Count -eq 0) { return '' }
     $text = $list[0]
     for ($i = 1; $i -lt $list.Count; $i++) {
         $next = $text + ', ' + $list[$i]
         $rest = $list.Count - $i - 1
-        $more = if ($rest -gt 0) { Format-Invariant ' ほか {0:N0} 件' $rest } else { '' }
-        if ((Get-DisplayWidth ($next + $more)) -gt $CellWidth) { return $text + (Format-Invariant ' ほか {0:N0} 件' ($list.Count - $i)) }
+        $more = if ($rest -gt 0) { Format-Invariant ' ほか {0:N0} {1}' $rest $Unit } else { '' }
+        if ((Get-DisplayWidth ($next + $more)) -gt $CellWidth) { return $text + (Format-Invariant ' ほか {0:N0} {1}' ($list.Count - $i) $Unit) }
         $text = $next
     }
     return $text
@@ -332,7 +347,7 @@ function Assert-CommandArgument($Bound, [string[]]$QuoteNames) {
     Stop-WithError (('どのパラメーターにも当たらない引数があります: {0}' -f $shown) + "`r`n" +
         'パラメーターの名前の書き間違いや、空白を含む値の引用符（"）の付け忘れがないかを確かめてください。コマンドプロンプトで値の最後を \" にしたとき（"C:\data\" など）も、後ろの引数がずれてこうなります。')
 }
-Assert-CommandArgument $PSBoundParameters @('OutputFolder')
+Assert-CommandArgument $PSBoundParameters @('OutputFolder', 'Merge')
 
 # .NET の IsPathRooted は | などの文字で例外を出すため、先頭の形で判定する
 function Test-RootedPath([string]$Text) {
@@ -1499,6 +1514,438 @@ function Get-ScreenLines {
 
 #endregion
 
+#region 結果を並べる（-Merge）
+
+$MergedPrefix = 'ServerInventoryMerged'
+$MergeHeading = '結果を並べます'   # 並べた結果の summary.txt の 2 行目。並べた結果のフォルダを見分けるのにも使う
+$Mark         = '○'
+$Dash         = '-'
+$GroupLimit   = 5                  # 画面の「サーバーによって違う項目」で、1 つの項目に出す値の数。超える分は「ほか N 通り」にまとめる
+# parameters.csv で違いを判定しない項目（サーバーごとに違うのが当たり前のもの）
+$NoCompareItems = @('コンピューター|ホスト名', 'コンピューター|完全修飾ドメイン名', 'コンピューター|シリアル番号', 'OS|インストール日', 'OS|最終起動')
+# 行を突き合わせて横に並べる一覧。KeyColumns は突き合わせる列、InfoColumns は左に置く列、ValueColumn はサーバーの列に書く列（空か、値が空なら ○）。
+# PresenceOnly はあるかないかだけで違いを判定するもの、Unknown は比べない値、LocalMember はサーバー自身の名前を .\ にそろえる列。
+# Set-StrictMode では、ハッシュテーブルにないキーを読むとエラーになるので、どの一覧にもすべてのキーを書く
+$MatrixDefs = [ordered]@{
+    Feature    = @{ KeyColumns = @('名前'); InfoColumns = @('表示名', '種類', '親'); ValueColumn = ''; PresenceOnly = $false; Unknown = ''; LocalMember = '' }
+    Software   = @{ KeyColumns = @('名前', 'ビット'); InfoColumns = @('発行元'); ValueColumn = 'バージョン'; PresenceOnly = $false; Unknown = ''; LocalMember = '' }
+    HotFix     = @{ KeyColumns = @('KB 番号'); InfoColumns = @('種類'); ValueColumn = 'インストール日'; PresenceOnly = $true; Unknown = ''; LocalMember = '' }
+    Service    = @{ KeyColumns = @('サービス名'); InfoColumns = @('表示名'); ValueColumn = 'スタートアップ'; PresenceOnly = $false; Unknown = '不明'; LocalMember = '' }
+    LocalUser  = @{ KeyColumns = @('ユーザー名'); InfoColumns = @(); ValueColumn = '有効'; PresenceOnly = $false; Unknown = ''; LocalMember = '' }
+    LocalGroup = @{ KeyColumns = @('グループ名', 'メンバー名'); InfoColumns = @(); ValueColumn = ''; PresenceOnly = $false; Unknown = ''; LocalMember = 'メンバー名' }
+    Share      = @{ KeyColumns = @('共有名'); InfoColumns = @('種類'); ValueColumn = 'パス'; PresenceOnly = $false; Unknown = ''; LocalMember = '' }
+}
+
+# このツールが保存した CSV は、すべての値を " で囲み、1 行に 1 件を書く。形の違うもの（Excel で上書き保存したものなど）は読めないとする
+$csvLinePattern  = New-Object Text.RegularExpressions.Regex ('^"(?:[^"]|"")*"(?:,"(?:[^"]|"")*")*$')
+$csvFieldPattern = New-Object Text.RegularExpressions.Regex ('"((?:[^"]|"")*)"')
+# summary.txt の 1 行目（版）と 2 行目（ホスト名、実行日時、管理者かどうか）。1.0.0 から同じ形
+$versionPattern  = New-Object Text.RegularExpressions.Regex ('\(Get-ServerInventory ([0-9][0-9.]*)\)\s*$')
+$summaryPattern  = New-Object Text.RegularExpressions.Regex ('^(\S+)\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+管理者: (はい|いいえ)\s*$')
+
+# 結果を読めない理由。この例外のメッセージを、そのまま「使わなかったフォルダ」や skipped.csv に書く
+function New-ReadError([string]$Message) {
+    return New-Object IO.InvalidDataException $Message
+}
+
+function Get-ReadErrorText([Exception]$Exception) {
+    $ex = Get-InnerException $Exception
+    if ($ex -is [IO.InvalidDataException]) { return $ex.Message }
+    return Get-ErrorText $ex
+}
+
+# \\?\ を外して表示用のパスにする。\\?\Volume{…}\ から外すと相対パスになるので、ドライブ文字と UNC のときだけ外す
+function ConvertTo-DisplayPath([string]$FullPath) {
+    if ($FullPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath -match '^\\\\\?\\[A-Za-z]:') { return $FullPath.Substring(4) }
+    return $FullPath
+}
+
+# 入力されたパスをフルパスにする。末尾の \ は、ドライブのルート以外は外す
+function Resolve-FullPath([string]$Text) {
+    $full = ConvertTo-DisplayPath $Text
+    if ($full -match '^[A-Za-z]:$') { $full += '\' }
+    try {
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
+        $full = [IO.Path]::GetFullPath($full)
+    } catch { }
+    if ($full -notmatch '^[A-Za-z]:\\$') { $full = $full.TrimEnd('\') }
+    return $full
+}
+
+# フォルダの中のファイルのパス（ドライブのルートでも \ が重ならないようにする）
+function Join-FilePath([string]$Dir, [string]$Name) {
+    return $Dir.TrimEnd('\') + '\' + $Name
+}
+
+# Excel 向けの ="..." を外す（画面に出すときと、名前を比べるときに使う）
+function ConvertFrom-ExcelText([string]$Text) {
+    if ($Text.Length -ge 3 -and $Text.StartsWith('="', [StringComparison]::Ordinal) -and $Text.EndsWith('"', [StringComparison]::Ordinal)) {
+        return $Text.Substring(2, $Text.Length - 3).Replace('""', '"')
+    }
+    return $Text
+}
+
+# このツールが保存した CSV を読み、$Columns の列を、その順に並べた行（string[]）の一覧を返す。
+# 列は見出しの名前で探すので、後の版で列が増えても読める
+function Read-ToolCsv([string]$FilePath, [string[]]$Columns) {
+    $name = [IO.Path]::GetFileName($FilePath)
+    $longPath = ConvertTo-LongPath $FilePath
+    if (-not [IO.File]::Exists($longPath)) { throw (New-ReadError ('{0} がありません' -f $name)) }
+    try {
+        $lines = [IO.File]::ReadAllLines($longPath, [Text.Encoding]::UTF8)
+    } catch {
+        throw (New-ReadError ('{0} を読めません: {1}' -f $name, (Get-ErrorText (Get-InnerException $_.Exception))))
+    }
+    $rows = [System.Collections.Generic.List[string[]]]::new()
+    $positions = $null
+    $fieldCount = 0
+    foreach ($line in $lines) {
+        if ($line.Length -eq 0) { continue }
+        if (-not $csvLinePattern.IsMatch($line)) { throw (New-ReadError ('{0} の形が違います。Excel で上書き保存したものは読めません' -f $name)) }
+        $found = $csvFieldPattern.Matches($line)
+        $fields = [string[]]::new($found.Count)
+        for ($i = 0; $i -lt $found.Count; $i++) { $fields[$i] = $found[$i].Groups[1].Value.Replace('""', '"') }
+        if ($null -eq $positions) {
+            $positions = [int[]]::new($Columns.Count)
+            for ($i = 0; $i -lt $Columns.Count; $i++) {
+                $positions[$i] = [Array]::IndexOf($fields, $Columns[$i])
+                if ($positions[$i] -lt 0) { throw (New-ReadError ('{0} の見出しが違います。「{1}」の列がありません' -f $name, $Columns[$i])) }
+            }
+            $fieldCount = $fields.Count
+            continue
+        }
+        if ($fields.Count -ne $fieldCount) { throw (New-ReadError ('{0} の形が違います。列の数が見出しと合いません' -f $name)) }
+        $row = [string[]]::new($Columns.Count)
+        for ($i = 0; $i -lt $Columns.Count; $i++) { $row[$i] = $fields[$positions[$i]] }
+        $rows.Add($row)
+    }
+    if ($null -eq $positions) { throw (New-ReadError ('{0} が空です' -f $name)) }
+    return , $rows
+}
+
+# 結果のフォルダを読む。並べた結果のフォルダのときは Merged を立てて返す。読めないときは、理由を例外で返す
+function Read-InventoryResult([string]$Dir) {
+    $result = @{
+        Dir = $Dir; Merged = $false; HostName = ''; Fqdn = ''; Label = ''; Time = [datetime]::MinValue; TimeText = ''; Admin = ''; Version = ''; SortKey = ''
+        Params = $null; ParamMap = $null; Lists = @{}; Skips = $null
+        Problems = ([System.Collections.Generic.List[string[]]]::new())   # 並べるときに読めなかった一覧（理由、項目、詳細）
+    }
+    $summaryPath = Join-FilePath $Dir 'summary.txt'
+    if (-not [IO.File]::Exists((ConvertTo-LongPath $summaryPath))) { throw (New-ReadError 'summary.txt がありません') }
+    try {
+        $lines = [IO.File]::ReadAllLines((ConvertTo-LongPath $summaryPath), [Text.Encoding]::UTF8)
+    } catch {
+        throw (New-ReadError ('summary.txt を読めません: {0}' -f (Get-ErrorText (Get-InnerException $_.Exception))))
+    }
+    if ($lines.Count -ge 2 -and $lines[1].StartsWith($MergeHeading, [StringComparison]::Ordinal)) {
+        $result.Merged = $true
+        return $result
+    }
+    $head = if ($lines.Count -ge 2) { $summaryPattern.Match($lines[1]) } else { $null }
+    if ($null -eq $head -or -not $head.Success) { throw (New-ReadError 'summary.txt の形が違います') }
+    $result.TimeText = $head.Groups[2].Value
+    $result.Time     = [datetime]::ParseExact($result.TimeText, $TimeFormat, $Invariant)
+    $result.Admin    = $head.Groups[3].Value
+    $version = $versionPattern.Match($lines[0])
+    if ($version.Success) { $result.Version = $version.Groups[1].Value }
+
+    # parameters.csv。行は [キー, 分類, 項目, 値, 備考]。キーは大文字と小文字を区別せずに突き合わせるため、大文字にそろえる
+    $paramRows = Read-ToolCsv (Join-FilePath $Dir 'parameters.csv') $ParamColumns
+    if ($paramRows.Count -eq 0) { throw (New-ReadError 'parameters.csv に値がありません') }
+    $result.Params   = [System.Collections.Generic.List[string[]]]::new()
+    $result.ParamMap = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($row in $paramRows) {
+        $key = ($row[0] + '|' + $row[1]).ToUpperInvariant()
+        # 同じ分類と項目が重なったときは、番号を付けて分ける（このツールの結果では起きない）
+        $base = $key
+        $n = 1
+        while ($result.ParamMap.ContainsKey($key)) { $n++; $key = $base + '|' + $n }
+        $entry = [string[]]@($key, $row[0], $row[1], $row[2], $row[3])
+        $result.Params.Add($entry)
+        $result.ParamMap[$key] = $entry
+    }
+    $hostKey = 'コンピューター|ホスト名'.ToUpperInvariant()
+    $fqdnKey = 'コンピューター|完全修飾ドメイン名'.ToUpperInvariant()
+    if ($result.ParamMap.ContainsKey($hostKey)) { $result.HostName = ConvertFrom-ExcelText $result.ParamMap[$hostKey][3] }
+    if (-not $result.HostName) { $result.HostName = $head.Groups[1].Value }
+    if ($result.ParamMap.ContainsKey($fqdnKey)) { $result.Fqdn = ConvertFrom-ExcelText $result.ParamMap[$fqdnKey][3] }
+    if (-not $result.Fqdn) { $result.Fqdn = $result.HostName }
+
+    # 取れなかった項目。読めなくても、ほかは並べる
+    try {
+        $result.Skips = Read-ToolCsv (Join-FilePath $Dir 'skipped.csv') $SkipColumns
+    } catch {
+        $result.Skips = [System.Collections.Generic.List[string[]]]::new()
+        $result.Problems.Add([string[]]@('読めない', '取れなかった項目', (Get-ReadErrorText $_.Exception)))
+    }
+
+    # 一覧。読めない一覧は、そのサーバーのその一覧だけを読めなかったものとする。
+    # 行が 0 件で、skipped.csv にその一覧が残っているときは、取れなかった一覧とする（Status にその理由）
+    foreach ($name in $ListDefs.Keys) {
+        $def = $ListDefs[$name]
+        $status = ''
+        try {
+            $rows = Read-ToolCsv (Join-FilePath $Dir $def.File) $def.Columns
+        } catch {
+            $rows = [System.Collections.Generic.List[string[]]]::new()
+            $status = '読めない'
+            $result.Problems.Add([string[]]@('読めない', $def.Label, (Get-ReadErrorText $_.Exception)))
+        }
+        if (-not $status -and $rows.Count -eq 0) {
+            foreach ($skip in $result.Skips) {
+                if ([string]::Equals($skip[1], $def.Label, [StringComparison]::Ordinal)) { $status = $skip[0]; break }
+            }
+        }
+        $result.Lists[$name] = @{ Rows = $rows; Status = $status }
+    }
+    return $result
+}
+
+# 行の順を決める。左のサーバーから順に、出てきた順。あとのサーバーにだけある行は、そのサーバーで直前にあった行の後ろに入れる
+function Get-MergedOrder($KeyLists) {
+    $order = [System.Collections.Generic.LinkedList[string]]::new()
+    $nodes = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($keys in $KeyLists) {
+        $cursor = $null
+        foreach ($key in $keys) {
+            if ($nodes.ContainsKey($key)) { $cursor = $nodes[$key]; continue }
+            if ($null -eq $cursor) { $cursor = $order.AddFirst($key) } else { $cursor = $order.AddAfter($cursor, $key) }
+            $nodes[$key] = $cursor
+        }
+    }
+    $result = [string[]]::new($order.Count)
+    $order.CopyTo($result, 0)
+    return , $result
+}
+
+# 値ごとにサーバーをまとめる。Order は出てきた順の値、Hosts は値ごとのサーバーの見出し
+function New-ValueGroups {
+    return @{
+        Order = ([System.Collections.Generic.List[string]]::new())
+        Hosts = ([System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal))
+    }
+}
+
+function Add-ValueGroup($Groups, [string]$Value, [string]$Label) {
+    if (-not $Groups.Hosts.ContainsKey($Value)) {
+        $Groups.Order.Add($Value)
+        $Groups.Hosts[$Value] = [System.Collections.Generic.List[string]]::new()
+    }
+    $Groups.Hosts[$Value].Add($Label)
+}
+
+# parameters.csv の備考をまとめる。同じ文のサーバーをまとめ、すべてのサーバーで同じ文なら、サーバーの名前を付けない
+function Join-MergedNote($Groups, [int]$ServerCount) {
+    if ($Groups.Order.Count -eq 0) { return '' }
+    $first = $Groups.Order[0]
+    if ($Groups.Order.Count -eq 1 -and $Groups.Hosts[$first].Count -eq $ServerCount) { return $first }
+    return (@(foreach ($note in $Groups.Order) { '{0}: {1}' -f ($Groups.Hosts[$note].ToArray() -join ', '), $note }) -join ' / ')
+}
+
+# parameters.csv を並べる。Rows は CSV の行、Diffs は画面の「サーバーによって違う項目」
+function New-MergedParameters($Servers) {
+    $keyLists = [System.Collections.Generic.List[object]]::new()
+    foreach ($server in $Servers) { $keyLists.Add([string[]]@(foreach ($entry in $server.Params) { $entry[0] })) }
+    $order = Get-MergedOrder $keyLists
+    $rows  = [System.Collections.Generic.List[object]]::new()
+    $diffs = [System.Collections.Generic.List[object]]::new()
+    foreach ($key in $order) {
+        $first = $null
+        foreach ($server in $Servers) { if ($server.ParamMap.ContainsKey($key)) { $first = $server.ParamMap[$key]; break } }
+        $cells   = [string[]]::new($Servers.Count)
+        $values  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $notes   = New-ValueGroups
+        $present = 0
+        $missing = 0
+        for ($i = 0; $i -lt $Servers.Count; $i++) {
+            $server = $Servers[$i]
+            if (-not $server.ParamMap.ContainsKey($key)) { $cells[$i] = ''; $missing++; continue }
+            $entry = $server.ParamMap[$key]
+            $cells[$i] = $entry[3]
+            $present++
+            if ($entry[4].Length -gt 0) { Add-ValueGroup $notes $entry[4] $server.Label }
+            # 取れなかった値（値が空欄で、備考に理由のあるもの）は比べない
+            if ($entry[3].Length -eq 0 -and $entry[4].Length -gt 0) { continue }
+            [void]$values.Add($entry[3])
+        }
+        $itemName = $first[1] + '|' + (ConvertFrom-ExcelText $first[2])
+        $diff = ''
+        if ($NoCompareItems -contains $itemName) { $diff = $Dash }
+        elseif (($present -gt 0 -and $missing -gt 0) -or $values.Count -gt 1) { $diff = 'あり' }
+        $line = [System.Collections.Generic.List[object]]::new()
+        $line.Add($first[1]); $line.Add($first[2]); $line.Add($diff)
+        foreach ($cell in $cells) { $line.Add($cell) }
+        $line.Add((Protect-ExcelText (Join-MergedNote $notes $Servers.Count)))
+        $rows.Add($line.ToArray())
+        if ($diff -eq 'あり') { $diffs.Add((New-ParamDiff $Servers $key $first)) }
+    }
+    return @{ Rows = $rows; Diffs = $diffs }
+}
+
+# 画面の「サーバーによって違う項目」の 1 項目。値ごとにサーバーをまとめ、サーバーの多い値から並べる。
+# その行がないサーバーは「（なし）」、取れなかったサーバーは「（取れませんでした）」として最後に置く
+function New-ParamDiff($Servers, [string]$Key, [string[]]$First) {
+    $groups  = New-ValueGroups
+    $missing = [System.Collections.Generic.List[string]]::new()
+    $failed  = [System.Collections.Generic.List[string]]::new()
+    foreach ($server in $Servers) {
+        if (-not $server.ParamMap.ContainsKey($Key)) { $missing.Add($server.Label); continue }
+        $entry = $server.ParamMap[$Key]
+        if ($entry[3].Length -eq 0 -and $entry[4].Length -gt 0) { $failed.Add($server.Label); continue }
+        $text = ConvertFrom-ExcelText $entry[3]
+        if ($text.Length -eq 0) { $text = '（空欄）' }
+        Add-ValueGroup $groups $text $server.Label
+    }
+    # サーバーの多い値から。同じ数なら出てきた順（数の並べ替えなので、5.1 と 7 で同じ順になる）
+    $index = 0
+    $sorted = @(@(foreach ($value in $groups.Order) { @{ Value = $value; Hosts = $groups.Hosts[$value]; Index = $index }; $index++ }) |
+        Sort-Object @{ Expression = { $_.Hosts.Count }; Descending = $true }, @{ Expression = { $_.Index } })
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($group in $sorted) { $list.Add([object[]]@($group.Hosts.ToArray(), $group.Value)) }
+    if ($missing.Count -gt 0) { $list.Add([object[]]@($missing.ToArray(), '（なし）')) }
+    if ($failed.Count -gt 0) { $list.Add([object[]]@($failed.ToArray(), '（取れませんでした）')) }
+    return @{ Label = ('{0} / {1}' -f $First[1], (ConvertFrom-ExcelText $First[2])); Groups = $list }
+}
+
+# 行を突き合わせて横に並べる一覧
+function New-MergedMatrix([string]$Name, $Servers) {
+    $def  = $ListDefs[$Name]
+    $mdef = $MatrixDefs[$Name]
+    $at = @{}
+    for ($i = 0; $i -lt $def.Columns.Count; $i++) { $at[$def.Columns[$i]] = $i }
+    $keyAt    = [int[]]@(foreach ($column in $mdef.KeyColumns) { $at[$column] })
+    $infoAt   = [int[]]@(foreach ($column in $mdef.InfoColumns) { $at[$column] })
+    $valueAt  = if ($mdef.ValueColumn) { $at[$mdef.ValueColumn] } else { -1 }
+    $memberAt = if ($mdef.LocalMember) { $at[$mdef.LocalMember] } else { -1 }
+
+    # サーバーごとに、突き合わせるキーと行を集める。キーは大文字にそろえる（大文字と小文字を区別せずに突き合わせる）
+    $maps     = [System.Collections.Generic.List[object]]::new()
+    $keyLists = [System.Collections.Generic.List[object]]::new()
+    $dashed   = [bool[]]::new($Servers.Count)
+    for ($s = 0; $s -lt $Servers.Count; $s++) {
+        $server = $Servers[$s]
+        $map  = [System.Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $keys = [System.Collections.Generic.List[string]]::new()
+        $list = $server.Lists[$Name]
+        $dashed[$s] = $list.Status.Length -gt 0
+        $prefix = $server.HostName + '\'
+        foreach ($source in $list.Rows) {
+            $row = $source
+            # サーバー自身の名前が付いたメンバー（AP01\Administrator）は、.\Administrator にそろえる
+            if ($memberAt -ge 0 -and $server.HostName) {
+                $plain = ConvertFrom-ExcelText $row[$memberAt]
+                if ($plain.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    $row = [string[]]$row.Clone()
+                    $row[$memberAt] = Protect-ExcelText ('.\' + $plain.Substring($prefix.Length))
+                }
+            }
+            if ($keyAt.Count -eq 1) { $key = $row[$keyAt[0]].ToUpperInvariant() }
+            else { $key = (@(foreach ($k in $keyAt) { $row[$k] }) -join "`t").ToUpperInvariant() }
+            if ($map.ContainsKey($key)) { continue }
+            $map[$key] = $row
+            $keys.Add($key)
+        }
+        $maps.Add($map)
+        $keyLists.Add($keys.ToArray())
+    }
+
+    $order = Get-MergedOrder $keyLists
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $diffCount = 0
+    foreach ($key in $order) {
+        $first = $null
+        foreach ($map in $maps) { if ($map.ContainsKey($key)) { $first = $map[$key]; break } }
+        $cells   = [string[]]::new($Servers.Count)
+        $values  = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $present = 0
+        $missing = 0
+        for ($s = 0; $s -lt $Servers.Count; $s++) {
+            if ($dashed[$s]) { $cells[$s] = $Dash; continue }
+            if (-not $maps[$s].ContainsKey($key)) { $cells[$s] = ''; $missing++; continue }
+            $row = $maps[$s][$key]
+            $present++
+            $value = if ($valueAt -ge 0 -and $row[$valueAt].Length -gt 0) { $row[$valueAt] } else { $Mark }
+            $cells[$s] = $value
+            if ($mdef.PresenceOnly) { continue }
+            # 読めなかった値（サービスのスタートアップの「不明」）は比べない
+            if ($mdef.Unknown -and [string]::Equals($value, $mdef.Unknown, [StringComparison]::Ordinal)) { continue }
+            [void]$values.Add($value)
+        }
+        $diff = ''
+        if (($present -gt 0 -and $missing -gt 0) -or $values.Count -gt 1) { $diff = 'あり'; $diffCount++ }
+        $line = [System.Collections.Generic.List[object]]::new()
+        foreach ($i in $keyAt) { $line.Add($first[$i]) }
+        foreach ($i in $infoAt) { $line.Add($first[$i]) }
+        $line.Add($diff)
+        foreach ($cell in $cells) { $line.Add($cell) }
+        $rows.Add($line.ToArray())
+    }
+    $columns = @($mdef.KeyColumns) + @($mdef.InfoColumns) + @('違い') + @(foreach ($server in $Servers) { Protect-ExcelText $server.Label })
+    return @{ Columns = [string[]]$columns; Rows = $rows; DiffCount = $diffCount }
+}
+
+# 突き合わせる値のない一覧は、先頭にホスト名の列を足して縦に積む
+function New-StackedList([string]$Name, $Servers) {
+    $def = $ListDefs[$Name]
+    $rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($server in $Servers) {
+        $list = $server.Lists[$Name]
+        if ($list.Status) { continue }
+        $label = Protect-ExcelText $server.Label
+        foreach ($row in $list.Rows) { $rows.Add([object[]](@($label) + @($row))) }
+    }
+    return @{ Columns = [string[]](@('ホスト名') + @($def.Columns)); Rows = $rows; DiffCount = -1 }
+}
+
+# -Merge の画面に出す行
+function Get-MergeScreenLines($Servers, $Diffs, $Merged) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add((Format-Invariant '{0} ({1} {2})' $ToolTitle $ToolName $ScriptVersion))
+    $lines.Add((Format-Invariant '{0}   {1:yyyy-MM-dd HH:mm:ss}' $MergeHeading $startTime))
+
+    $lines.Add('')
+    $lines.Add((Format-Invariant '■ 並べた結果（{0:N0} 台）' $Servers.Count))
+    $serverRows = @(foreach ($server in $Servers) { , [string[]]@($server.Label, $server.TimeText, $server.Admin, $server.Version) })
+    $lines.AddRange([string[]](Format-TextTable ([string[]]@('ホスト名', '実行日時', '管理者', '版')) ([bool[]]@($false, $false, $false, $false)) $serverRows))
+
+    $lines.Add('')
+    $lines.Add('■ サーバーによって違う項目')
+    if ($Diffs.Count -eq 0) { $lines.Add('    （ありません）') }
+    foreach ($diff in $Diffs) {
+        $lines.Add(' ' + $diff.Label)
+        $shown = @(for ($i = 0; $i -lt [math]::Min($GroupLimit, $diff.Groups.Count); $i++) { , [string[]]@((Format-ListCell $diff.Groups[$i][0] '台'), $diff.Groups[$i][1]) })
+        $width = 0
+        foreach ($group in $shown) { $width = [math]::Max($width, (Get-DisplayWidth $group[0])) }
+        foreach ($group in $shown) { $lines.Add(('   ' + (Format-Cell $group[0] $width $false) + '  ' + $group[1]).TrimEnd()) }
+        if ($diff.Groups.Count -gt $GroupLimit) {
+            $lines.Add((Format-Invariant '   （ほか {0:N0} 通り。parameters.csv を確認してください）' ($diff.Groups.Count - $GroupLimit)))
+        }
+    }
+
+    $lines.Add('')
+    $lines.Add('■ 一覧')
+    $listRows = @(foreach ($name in $ListDefs.Keys) {
+        $item = $Merged[$name]
+        $diffText = if ($item.DiffCount -lt 0) { $Dash } else { Format-Invariant '{0:N0}' $item.DiffCount }
+        , [string[]]@($ListDefs[$name].Label, (Format-Invariant '{0:N0}' $item.Rows.Count), $diffText)
+    })
+    $lines.AddRange([string[]](Format-TextTable ([string[]]@('一覧', '行', '違いのある行')) ([bool[]]@($false, $true, $true)) $listRows))
+    return , $lines
+}
+
+# 使わなかったフォルダの行。$Unused の要素は [ホスト名, 理由, フォルダ, 詳細]
+function Get-UnusedLines($Unused) {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    if ($Unused.Count -gt 0) {
+        $lines.Add((Format-Invariant '※ 使わなかったフォルダが {0:N0} つあります' $Unused.Count))
+        foreach ($entry in $Unused) { $lines.Add(('   {0}（{1}）' -f $entry[2], $entry[3])) }
+    }
+    return , $lines.ToArray()
+}
+
+#endregion
+
 #region 引数の確認
 
 $isAdmin = $false
@@ -1517,6 +1964,23 @@ if ($OutputFolder) {
     $outputText = Resolve-StartPath $outputText
 }
 
+# -Merge は、-File で起動すると配列を渡せないため、カンマ区切りの文字列で受ける。
+# カンマを含む名前のフォルダのため、全体が 1 つのフォルダとして存在するときは区切らない
+$mergeMode  = $PSBoundParameters.ContainsKey('Merge')
+$mergeRoots = New-Object 'System.Collections.Generic.List[string]'
+if ($mergeMode) {
+    $whole = Remove-Quote $Merge
+    if ($whole.Contains('"')) { Stop-WithQuoteError '-Merge' $whole }
+    $isWhole = $false
+    try { $isWhole = $whole.Contains(',') -and [IO.Directory]::Exists((ConvertTo-LongPath (Resolve-FullPath (Resolve-StartPath $whole)))) } catch { }
+    $mergeTexts = if ($isWhole) { @($whole) } else { @(foreach ($part in ($whole -split ',')) { $text = (Remove-Quote $part).Trim("'"); if ($text) { $text } }) }
+    foreach ($text in $mergeTexts) {
+        $full = Resolve-FullPath (Resolve-StartPath $text)
+        if (-not ($mergeRoots -contains $full)) { $mergeRoots.Add($full) }
+    }
+    if ($mergeRoots.Count -eq 0) { Stop-WithError '-Merge には、並べる結果のフォルダを指定してください' }
+}
+
 $startTime    = Get-Date
 $domainJoined = $null
 
@@ -1524,23 +1988,21 @@ $domainJoined = $null
 
 #region 保存先の準備
 
-# 集め終わってから書き込めないと分かるのを避けるため、先に保存先のフォルダを作っておく
-$runDir = $null
-if (-not $NoSave) {
+# 保存先のフォルダを作る。中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする
+function New-RunFolder([string]$RunName) {
     $baseDir = if ($outputText) { $outputText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
+    $dir = $null
     try {
         $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
-        $runName = Format-Invariant 'ServerInventory_{0}_{1:yyyyMMdd_HHmmss}' $machineName $startTime
-        $runDir  = Join-Path $baseDir $runName
-        # 中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする
+        $dir = Join-Path $baseDir $RunName
         $suffix = 1
-        while ([IO.Directory]::Exists((ConvertTo-LongPath $runDir)) -or [IO.File]::Exists((ConvertTo-LongPath $runDir))) {
+        while ([IO.Directory]::Exists((ConvertTo-LongPath $dir)) -or [IO.File]::Exists((ConvertTo-LongPath $dir))) {
             $suffix++
-            $runDir = Join-Path $baseDir ('{0}_{1}' -f $runName, $suffix)
+            $dir = Join-Path $baseDir ('{0}_{1}' -f $RunName, $suffix)
         }
-        [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $runDir))
+        [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $dir))
     } catch {
         $ex = Get-InnerException $_.Exception
         $message = '保存先に書き込めません: {0}（{1}）' -f $baseDir, (Get-ErrorText $ex)
@@ -1550,9 +2012,228 @@ if (-not $NoSave) {
         }
         Stop-WithError ($message + "`r`n" + '-NoSave を付けると、画面に表示だけします')
     }
+    return $dir
 }
 
 #endregion
+
+#region 結果を並べる（-Merge のときは、ここで終わる）
+
+if ($mergeMode) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+
+    # 結果のフォルダを探す。指定したフォルダに parameters.csv があればそれを、なければすぐ下のフォルダから探す
+    $candidates = New-Object 'System.Collections.Generic.List[object]'
+    $seenDirs   = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    for ($r = 0; $r -lt $mergeRoots.Count; $r++) {
+        $root = $mergeRoots[$r]
+        $longRoot = ConvertTo-LongPath $root
+        if (-not [IO.Directory]::Exists($longRoot)) {
+            $message = '-Merge のフォルダを開けません: {0}（フォルダが見つかりません）' -f $root
+            # 管理者として開いた PowerShell からは、通常の権限で割り当てたネットワークドライブが見えない
+            if ($isAdmin -and $root -match '^[A-Za-z]:' -and -not [IO.Directory]::Exists($root.Substring(0, 2) + '\')) {
+                $message += "`r`n" + '管理者として実行した PowerShell からは、通常の権限で割り当てたネットワークドライブは見えません。\\server\share の形で指定してください'
+            }
+            Stop-WithError $message
+        }
+        if ([IO.File]::Exists((ConvertTo-LongPath (Join-FilePath $root 'parameters.csv')))) {
+            if ($seenDirs.Add($root)) { $candidates.Add(@{ Dir = $root; Root = $r; Explicit = $true }) }
+            continue
+        }
+        $children = $null
+        try {
+            $children = [IO.Directory]::GetDirectories($longRoot)
+        } catch {
+            Stop-WithError ('-Merge のフォルダを開けません: {0}（{1}）' -f $root, (Get-ErrorText (Get-InnerException $_.Exception)))
+        }
+        foreach ($child in $children) {
+            $childDir = ConvertTo-DisplayPath $child
+            if (-not [IO.File]::Exists((ConvertTo-LongPath (Join-FilePath $childDir 'parameters.csv')))) { continue }
+            if ($seenDirs.Add($childDir)) { $candidates.Add(@{ Dir = $childDir; Root = $r; Explicit = $false }) }
+        }
+    }
+
+    # 読む。読めない結果は「使わなかったフォルダ」に残して、残りを並べる
+    $results  = New-Object 'System.Collections.Generic.List[object]'
+    $unused   = New-Object 'System.Collections.Generic.List[string[]]'   # ホスト名、理由、フォルダ、詳細
+    $rootUsed = New-Object 'int[]' $mergeRoots.Count
+    try {
+        for ($i = 0; $i -lt $candidates.Count; $i++) {
+            $candidate = $candidates[$i]
+            Write-Progress -Activity $ToolTitle -Status (Format-Invariant '結果を読んでいます（{0:N0} / {1:N0}）' ($i + 1) $candidates.Count) -PercentComplete ([int](100 * $i / $candidates.Count))
+            $result = $null
+            try {
+                $result = Read-InventoryResult $candidate.Dir
+            } catch {
+                $rootUsed[$candidate.Root]++
+                $unused.Add([string[]]@('', '読めない', $candidate.Dir, (Get-ReadErrorText $_.Exception)))
+            }
+            if ($null -eq $result) { continue }
+            if ($result.Merged) {
+                # 親のフォルダの中の、並べた結果のフォルダは黙って飛ばす。直接指定されたときは、使わなかったフォルダとして知らせる
+                if ($candidate.Explicit) {
+                    $rootUsed[$candidate.Root]++
+                    $unused.Add([string[]]@('', '読めない', $candidate.Dir, '並べた結果のフォルダです。各サーバーの結果のフォルダを指定してください'))
+                }
+                continue
+            }
+            $rootUsed[$candidate.Root]++
+            # 指定した順。親のフォルダの中は、ホスト名の順（文字の番号の順で、5.1 と 7 で同じ順にする）
+            $result.SortKey = Format-Invariant '{0:D6}|{1}|{2}' $candidate.Root $result.HostName.ToUpperInvariant() $candidate.Dir.ToUpperInvariant()
+            $results.Add($result)
+        }
+    } finally {
+        Write-Progress -Activity $ToolTitle -Completed
+    }
+    for ($r = 0; $r -lt $mergeRoots.Count; $r++) {
+        if ($rootUsed[$r] -eq 0) { Stop-WithError ('Get-ServerInventory の結果が見つかりません: {0}（結果のフォルダか、結果のフォルダを入れたフォルダを指定してください）' -f $mergeRoots[$r]) }
+    }
+
+    $sortKeys = [string[]]@(foreach ($result in $results) { $result.SortKey })
+    $sorted   = $results.ToArray()
+    [Array]::Sort([Array]$sortKeys, [Array]$sorted, [Collections.IComparer][StringComparer]::Ordinal)
+
+    # 同じサーバー（完全修飾ドメイン名が同じ）の結果が複数あるときは、実行日時の新しいものを使う
+    $servers = New-Object 'System.Collections.Generic.List[object]'
+    $byId    = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($result in $sorted) {
+        if (-not $byId.ContainsKey($result.Fqdn)) {
+            $byId[$result.Fqdn] = $servers.Count
+            $servers.Add($result)
+            continue
+        }
+        $at = $byId[$result.Fqdn]
+        $older = $result
+        if ($result.Time -gt $servers[$at].Time) { $older = $servers[$at]; $servers[$at] = $result }
+        $unused.Add([string[]]@($older.HostName, '使わなかった', $older.Dir, '同じサーバーの新しい結果があるため'))
+    }
+
+    # 列の見出しはホスト名。ホスト名が同じで、完全修飾ドメイン名が違うサーバーは、完全修飾ドメイン名にする
+    $hostCounts = @{}
+    foreach ($server in $servers) { $hostCounts[$server.HostName] = 1 + [int]$hostCounts[$server.HostName] }
+    foreach ($server in $servers) { $server.Label = if ($hostCounts[$server.HostName] -gt 1) { $server.Fqdn } else { $server.HostName } }
+
+    if ($servers.Count -lt 2) {
+        $Host.UI.WriteErrorLine((Format-Invariant '並べるには、2 台以上の結果が要ります（読めた結果: {0:N0} 台）' $servers.Count))
+        foreach ($line in (Get-UnusedLines $unused)) { Write-Host $line }
+        exit 1
+    }
+
+    $runDir = $null
+    if (-not $NoSave) { $runDir = New-RunFolder (Format-Invariant '{0}_{1:yyyyMMdd_HHmmss}' $MergedPrefix $startTime) }
+
+    $finished      = $false
+    $unexpected    = $false
+    $saveError     = $null
+    $screen        = $null
+    $tail          = New-Object 'System.Collections.Generic.List[string]'
+    $skipRows      = New-Object 'System.Collections.Generic.List[object]'   # ホスト名、理由、項目、詳細
+    $itemSkipCount = 0
+    try {
+        Write-Progress -Activity $ToolTitle -Status '並べています'
+        $paramResult = New-MergedParameters $servers
+        $mergedLists = [ordered]@{}
+        foreach ($name in $ListDefs.Keys) {
+            if ($MatrixDefs.Contains($name)) { $mergedLists[$name] = New-MergedMatrix $name $servers }
+            else { $mergedLists[$name] = New-StackedList $name $servers }
+        }
+
+        # 取れなかった項目。各サーバーの skipped.csv と、並べるときに読めなかった一覧（対象外は数えない）
+        $failedCount = 0
+        foreach ($server in $servers) {
+            $label = Protect-ExcelText $server.Label
+            foreach ($skip in $server.Skips) {
+                $skipRows.Add([object[]]@($label, $skip[0], $skip[1], $skip[2]))
+                if (-not [string]::Equals($skip[0], '対象外', [StringComparison]::Ordinal)) { $failedCount++ }
+            }
+            foreach ($problem in $server.Problems) {
+                $skipRows.Add([object[]]@($label, $problem[0], $problem[1], (Protect-ExcelText $problem[2])))
+                $failedCount++
+            }
+        }
+        # 画面の「取れなかったもの」に出すのはここまで。使わなかったフォルダは、画面には別に出す
+        $itemSkipCount = $skipRows.Count
+        foreach ($entry in $unused) {
+            $skipRows.Add([object[]]@((Protect-ExcelText $entry[0]), $entry[1], '結果のフォルダ', (Protect-ExcelText ('{0}（{1}）' -f $entry[2], $entry[3]))))
+        }
+
+        $screen = Get-MergeScreenLines $servers $paramResult.Diffs $mergedLists
+        $nonAdmin = @(foreach ($server in $servers) { if ($server.Admin -eq 'いいえ') { $server.Label } })
+        if ($nonAdmin.Count -gt 0) { $tail.Add(('※ 管理者でなく実行した結果があります（{0}）。取れる情報の違いが、違いとして出ることがあります' -f (Format-ListCell $nonAdmin '台'))) }
+        if ($failedCount -gt 0) { $tail.Add((Format-Invariant '※ 取れなかった項目が {0:N0} 件あります（skipped.csv を確認してください）' $failedCount)) }
+        $tail.AddRange([string[]](Get-UnusedLines $unused))
+        $tail.Add(('所要 {0}' -f (Format-Duration $sw.Elapsed)))
+
+        if ($runDir) {
+            Write-Progress -Activity $ToolTitle -Status '結果を保存しています'
+            try {
+                $summary = New-Object 'System.Collections.Generic.List[string]'
+                $summary.AddRange([string[]]$screen)
+                $summary.Add('')
+                $summary.AddRange([string[]]$tail.ToArray())
+                $summary.Add(('保存先: {0}' -f $runDir))
+                [IO.File]::WriteAllLines((ConvertTo-LongPath (Join-Path $runDir 'summary.txt')), [string[]]$summary, $Utf8Bom)
+
+                $serverRows = New-Object 'System.Collections.Generic.List[object]'
+                foreach ($server in $servers) {
+                    $serverRows.Add([object[]]@(foreach ($value in @($server.HostName, $server.Fqdn, $server.TimeText, $server.Admin, $server.Version, $server.Dir)) { Protect-ExcelText $value }))
+                }
+                Save-Csv (ConvertTo-LongPath (Join-Path $runDir 'servers.csv')) @('ホスト名', '完全修飾ドメイン名', '実行日時', '管理者', '版', 'フォルダ') $serverRows
+
+                $paramHead = @('分類', '項目', '違い') + @(foreach ($server in $servers) { Protect-ExcelText $server.Label }) + @('備考')
+                Save-Csv (ConvertTo-LongPath (Join-Path $runDir 'parameters.csv')) $paramHead $paramResult.Rows
+                foreach ($name in $ListDefs.Keys) {
+                    Save-Csv (ConvertTo-LongPath (Join-Path $runDir $ListDefs[$name].File)) $mergedLists[$name].Columns $mergedLists[$name].Rows
+                }
+                Save-Csv (ConvertTo-LongPath (Join-Path $runDir 'skipped.csv')) (@('ホスト名') + $SkipColumns) $skipRows
+            } catch {
+                $saveError = Get-ErrorText (Get-InnerException $_.Exception)
+            }
+        }
+        $finished = $true
+    } catch {
+        # 想定外のエラーは、Ctrl+C の「中断しました」と区別して知らせる
+        $unexpected = $true
+        throw
+    } finally {
+        Write-Progress -Activity $ToolTitle -Completed
+        if (-not $finished -or $saveError) {
+            # 消すのは、このツールが作った保存先のフォルダだけ
+            if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
+            $runDir = $null
+            if ($unexpected) { Write-Host 'エラーで止まりました。結果は保存していません。' -ForegroundColor Yellow }
+            elseif (-not $finished) { Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow }
+        }
+    }
+
+    foreach ($line in $screen) {
+        if ($line.StartsWith('■', [StringComparison]::Ordinal)) { Write-Host $line -ForegroundColor Cyan } else { Write-Host $line }
+    }
+    Write-Host ''
+    # 保存しなかったときは skipped.csv がないので、理由を画面に出す
+    foreach ($line in $tail) { Write-Host $(if ($runDir) { $line } else { $line.Replace('skipped.csv を確認してください', '下の一覧を確認してください') }) }
+    if (-not $runDir -and $itemSkipCount -gt 0) {
+        Write-Host ''
+        Write-Host '■ 取れなかったもの' -ForegroundColor Cyan
+        $skipScreen = @(for ($i = 0; $i -lt $itemSkipCount; $i++) { , [string[]]@(foreach ($value in $skipRows[$i]) { ConvertFrom-ExcelText $value }) })
+        foreach ($line in (Format-TextTable ([string[]]@('ホスト名', '理由', '項目', '詳細')) ([bool[]]@($false, $false, $false, $false)) $skipScreen)) { Write-Host $line }
+    }
+
+    $exitCode = 0
+    if ($saveError) {
+        Write-Warning ('結果を保存できませんでした: {0}' -f $saveError)
+        $exitCode = 1
+    } elseif ($runDir) {
+        Write-Host ('保存先: {0}' -f $runDir)
+    }
+    exit $exitCode
+}
+
+#endregion
+
+# 集め終わってから書き込めないと分かるのを避けるため、先に保存先のフォルダを作っておく
+$runDir = $null
+if (-not $NoSave) { $runDir = New-RunFolder (Format-Invariant 'ServerInventory_{0}_{1:yyyyMMdd_HHmmss}' $machineName $startTime) }
 
 $finished   = $false
 $unexpected = $false
