@@ -857,7 +857,7 @@ exit $LASTEXITCODE
     #region 保存の失敗と想定外のエラー
 
     Write-Section '保存の失敗と想定外のエラー'
-    $saveFailTool = New-PatchedTool 'savefail' ($fakePairs + , @("            Save-Csv (ConvertTo-LongPath (Join-Path `$runDir 'skipped.csv')) `$SkipColumns `$skipRows", "            throw 'disk full'"))
+    $saveFailTool = New-PatchedTool 'savefail' ($fakePairs + , @("            Save-Csv (ConvertTo-LongPath (Join-FilePath `$runDir 'skipped.csv')) `$SkipColumns `$skipRows", "            throw 'disk full'"))
     $saveFail = Invoke-Fake @{} 'a' @{ FAKE_FAIL = 'Get-Disk' } $saveFailTool
     Assert-Equal '保存できない: 警告' (Test-Contains $saveFail.Log '結果を保存できませんでした: disk full') 'True'
     Assert-Equal '保存できない: 作ったフォルダを消す' ([string]$saveFail.Dir) ''
