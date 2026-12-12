@@ -1047,6 +1047,8 @@ function Read-UrlDocument([byte[]]$Bytes) {
                 $line.Key     = $content.Substring(0, $eq).Trim()
                 $line.Head    = $content.Substring(0, $eq + 1)
                 $line.Value   = $content.Substring($eq + 1).Trim()
+                # Windows（INI の読み取り）は、値を囲む " を外して読む
+                if ($line.Value.Length -ge 2 -and $line.Value.StartsWith('"') -and $line.Value.EndsWith('"')) { $line.Value = $line.Value.Substring(1, $line.Value.Length - 2) }
             }
         }
         $doc.Lines.Add($line)
@@ -1057,7 +1059,7 @@ function Read-UrlDocument([byte[]]$Bytes) {
 
 # .url の項目の値（URL・IconFile・IconIndex）。Windows と同じく、[InternetShortcut.A] があって [InternetShortcut] の値と同じときだけ
 # [InternetShortcut.W]（UTF-7）の値を使い、それ以外は [InternetShortcut] の値を使う（メモ帳で最初の行だけを直したものは、Windows もその値を開く）。
-# [InternetShortcut] になければ、.W か .A の値
+# [InternetShortcut] の値が空かないときは ''
 function Get-UrlValue($Doc, [string]$Key) {
     $plain = $null
     $ansi  = $null
@@ -1069,13 +1071,10 @@ function Get-UrlValue($Doc, [string]$Key) {
         elseif ($kind -eq 'Ansi' -and $null -eq $ansi) { $ansi = $line.Value }
         elseif ($kind -eq 'Wide' -and $null -eq $wide) { $wide = ConvertFrom-Utf7 $line.Value }
     }
-    if ($null -ne $plain) {
-        if ($null -ne $wide -and $null -ne $ansi -and [string]::Equals($ansi, $plain, [StringComparison]::Ordinal)) { return $wide }
-        return $plain
-    }
-    if ($null -ne $wide) { return $wide }
-    if ($null -ne $ansi) { return $ansi }
-    return ''
+    # [InternetShortcut] の値が空かないときは、Windows はほかの見出しの値を見ない（何も開かない）
+    if ([string]::IsNullOrEmpty($plain)) { return '' }
+    if ($null -ne $wide -and $null -ne $ansi -and [string]::Equals($ansi, $plain, [StringComparison]::Ordinal)) { return $wide }
+    return $plain
 }
 
 # .url に値を書けるか。書き換えると、[InternetShortcut] と .A には同じ値（ファイルの文字コードで書けない文字は ? になる）、
