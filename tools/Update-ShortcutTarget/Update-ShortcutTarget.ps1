@@ -1,15 +1,17 @@
 ﻿<#
 .SYNOPSIS
-    ショートカット（.lnk）のリンク先にある共有フォルダのサーバーを、確認したうえでまとめて置き換えます。
+    ショートカット（.lnk・.url）のリンク先にある共有フォルダのサーバーを、確認したうえでまとめて置き換えます。
 
 .DESCRIPTION
     指定したフォルダの中のショートカットを調べ、リンク先・引数・作業フォルダ・アイコンの場所・コメントにある
-    共有フォルダのパス（\\サーバー\…）を一覧にします。
+    共有フォルダのパス（\\サーバー\…）を一覧にします。インターネット ショートカット（.url）は、file: のリンク先
+    （file://サーバー/共有/…）とアイコンの場所を調べます。
 
     -From を指定しないときは、棚卸しとして、共有フォルダを指すショートカットをすべて一覧にし、サーバーごとの件数を表示します。
     -From だけを指定したときは、そのサーバーを指すショートカットを一覧にします。
     -From と -To を指定したときは、置き換え先があるかを確かめてから置き換えの予定を表示し、Y を入力すると置き換えます。
     元のファイルは、結果のフォルダの backup に控えます。-To を指定しないときは、ファイルを変更しません。
+    -Restore に置き換えたときの結果のフォルダを指定すると、そのときに置き換えたショートカットを、控えで元に戻します。
 
     権限がなくて読めないフォルダはスキップし、件数を表示します。
     ジャンクションやシンボリックリンクはたどりません。
@@ -18,8 +20,8 @@
         powershell -ExecutionPolicy Bypass -File .\Update-ShortcutTarget.ps1 -Path C:\Users\yamada\Desktop
 
 .PARAMETER Path
-    調べるフォルダか、ショートカットのファイル。フォルダを指定すると、サブフォルダも含めて調べます。
-    複数指定するときは、カンマで区切って 1 つの文字列にします。必ず指定します。
+    調べるフォルダか、ショートカット（.lnk・.url）のファイル。フォルダを指定すると、サブフォルダも含めて調べます。
+    複数指定するときは、カンマで区切って 1 つの文字列にします。-Restore のとき以外は、必ず指定します。
 
 .PARAMETER From
     置き換える前のサーバー。IP アドレスかサーバー名（192.168.1.10、oldfs）、または共有フォルダのパス（\\192.168.1.10\営業）で書きます。
@@ -32,14 +34,18 @@
     調べないフォルダやファイル。ワイルドカード（*）で、カンマで区切って書きます。
     \ を含まない書き方は名前に、ドライブや \\ で始まる書き方はフルパスに、それ以外は -Path から見た相対パスに当てはめます。
 
+.PARAMETER Restore
+    元に戻すときに、置き換えたときの結果のフォルダ（ShortcutTarget_<ホスト名>_<日時>）を指定します。
+    置き換えた後に変わったショートカットは戻しません。-Path・-From・-To・-Exclude とは一緒に使えません。
+
 .PARAMETER Force
-    確認せずに置き換えます。
+    確認せずに置き換えます（-Restore のときは、確認せずに戻します）。
 
 .PARAMETER OutputFolder
     結果の保存先。省略すると、スクリプトと同じフォルダに保存します。
 
 .PARAMETER NoSave
-    結果を保存せず、画面表示だけにします。置き換えるときは使えません。
+    結果を保存せず、画面表示だけにします。置き換えるときと、元に戻すときは使えません。
 
 .PARAMETER _UnknownArgument
     指定しません。どのパラメーターにも当たらない引数（パラメーターの名前の書き間違いなど）を受け取り、
@@ -60,8 +66,13 @@
 
     共有名も変わったときに、\\192.168.1.10\営業 の下を \\192.168.2.20\sales の下に置き換えます。
 
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\Update-ShortcutTarget.ps1 -Restore C:\tools\ShortcutTarget_PC01_20261114_100005
+
+    置き換えたときの結果のフォルダを指定して、そのときに置き換えたショートカットを元に戻します（確認してから戻します）。
+
 .NOTES
-    Update-ShortcutTarget 1.0.2
+    Update-ShortcutTarget 1.1.0
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -80,6 +91,8 @@ param(
     [string[]]$To = @(),
 
     [string[]]$Exclude = @(),
+
+    [string]$Restore,
 
     [switch]$Force,
 
@@ -101,7 +114,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion  = '1.0.2'
+$ScriptVersion  = '1.1.0'
 $ToolTitle      = 'ショートカットのリンク先置き換え'
 $ScreenRows     = 200       # 画面に表示するショートカットの件数（保存するときだけ。超えた分はファイルを見てもらう）
 $ProgressMs     = 250       # 進捗表示の間隔（ミリ秒）
@@ -117,6 +130,7 @@ $OnlineMask     = 0x00441000
 $ShortcutColumns = 'ショートカット', 'サーバー', 'リンク先', '引数', '作業フォルダ', 'アイコンの場所', 'コメント', '最終更新日時', '結果', '備考', '控え'
 $ChangeColumns  = 'ショートカット', '項目', '置き換える前', '置き換えた後', '結果'
 $SkipColumns    = '理由', 'パス', '詳細'
+$RestoreColumns = 'ショートカット', '結果', '備考', '戻した控え', '控え'
 $TimeFormat     = 'yyyy/MM/dd HH:mm:ss'
 $Invariant      = [Globalization.CultureInfo]::InvariantCulture
 $Utf8Bom        = New-Object Text.UTF8Encoding $true
@@ -136,6 +150,14 @@ $StFail     = '失敗'
 $StNo       = '置き換えなかった'
 $StatusOrder = @{ $StPlan = 0; $StNotFound = 1; $StUnreach = 2; $StCannot = 3 }
 
+# 元に戻す予定と結果（-Restore）。戻せないものは、予定に理由を付けて「戻せない（置き換えた後に変わった）」のように表示する
+$RsPlan     = '戻す'
+$RsAlready  = 'すでに戻っている'
+$RsCannot   = '戻せない'
+$RsDone     = '戻した'
+$RsFail     = '失敗'
+$RsNo       = '戻さなかった'
+
 # ショートカットの 5 つの項目。リンク先・作業フォルダ・アイコンの場所は値全体が 1 つのパス、引数とコメントは文
 $FieldKeys  = 'Target', 'Arguments', 'WorkDir', 'IconPath', 'Comment'
 $FieldNames = @{ Target = 'リンク先'; Arguments = '引数'; WorkDir = '作業フォルダ'; IconPath = 'アイコンの場所'; Comment = 'コメント' }
@@ -145,6 +167,11 @@ $PathFields = @{ Target = $true; WorkDir = $true; IconPath = $true }
 # ほかの項目にも別の項目の文字が混ざる。アイコンの場所と引数は、これを超えると書くときに黙って切られる。
 # リンク先は、MAX_PATH（260）未満でないと設定できない
 $MaxLength = @{ Target = 259; Arguments = 1023; WorkDir = 260; IconPath = 259; Comment = 260 }
+# インターネット ショートカット（.url）で扱える長さ。リンク先は Windows が扱える URL の長さ（INTERNET_MAX_URL_LENGTH）、アイコンの場所は MAX_PATH
+$UrlMaxLength = @{ Target = 2083; IconPath = 259 }
+# .url の中の、リンク先を書く見出し。日本語などを含むと、Windows は [InternetShortcut.A]（OS の文字コード）と
+# [InternetShortcut.W]（UTF-7）にも同じ値を書く
+$UrlSections = @{ 'INTERNETSHORTCUT' = 'Plain'; 'INTERNETSHORTCUT.A' = 'Ansi'; 'INTERNETSHORTCUT.W' = 'Wide' }
 
 # ショートカットのファイルの、文字の項目（StringData）の順と目印（LinkFlags のビット）。この順に並んでいる
 $StringFields = @(, @(0x4, 'Comment')) + @(, @(0x8, 'Relative')) + @(, @(0x10, 'WorkDir')) + @(, @(0x20, 'Arguments')) + @(, @(0x40, 'IconPath'))
@@ -170,10 +197,10 @@ function ConvertTo-LongPath([string]$FullPath) {
     return '\\?\' + $FullPath
 }
 
-# 表示・保存用に \\?\ を外す
+# 表示・保存用に \\?\ を外す。\\?\Volume{…}\ から外すと相対パスになるので、ドライブ文字と UNC のときだけ外す
 function ConvertTo-DisplayPath([string]$FullPath) {
-    if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath -match '^\\\\\?\\[A-Za-z]:') { return $FullPath.Substring(4) }
     return $FullPath
 }
 
@@ -296,7 +323,7 @@ function Assert-CommandArgument($Bound, [string[]]$QuoteNames) {
     Stop-WithError (('どのパラメーターにも当たらない引数があります: {0}' -f $shown) + "`r`n" +
         'パラメーターの名前の書き間違いや、空白を含む値の引用符（"）の付け忘れがないかを確かめてください。コマンドプロンプトで値の最後を \" にしたとき（"C:\data\" など）も、後ろの引数がずれてこうなります。')
 }
-Assert-CommandArgument $PSBoundParameters @('Path', 'From', 'To', 'Exclude', 'OutputFolder')
+Assert-CommandArgument $PSBoundParameters @('Path', 'From', 'To', 'Exclude', 'OutputFolder', 'Restore')
 
 # .NET の IsPathRooted は | などの文字で例外を出すため、先頭の形で判定する
 function Test-RootedPath([string]$Text) {
@@ -390,6 +417,16 @@ function Get-SortText([string]$Text) {
     return $Text.ToUpperInvariant()
 }
 
+# 調べるショートカットのファイルか（.lnk か .url）
+function Test-ShortcutName([string]$Name) {
+    return $Name.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase) -or $Name.EndsWith('.url', [StringComparison]::OrdinalIgnoreCase)
+}
+
+# インターネット ショートカット（.url）か
+function Test-UrlName([string]$Name) {
+    return $Name.EndsWith('.url', [StringComparison]::OrdinalIgnoreCase)
+}
+
 #endregion
 
 #region 引数の確認
@@ -399,6 +436,99 @@ try {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 } catch { }
+
+# -Restore（元に戻す）。置き換えたときの結果のフォルダの shortcuts.csv と changes.csv を読み、戻すショートカットの一覧を作る。
+# 読めないときは、保存先を作る前に止める
+$restoring    = $PSBoundParameters.ContainsKey('Restore')
+$restoreDir   = $null
+$restoreRows  = New-Object 'System.Collections.Generic.List[object]'
+$RestoreKeys  = @{ 'リンク先' = 'Target'; '引数' = 'Arguments'; '作業フォルダ' = 'WorkDir'; 'アイコンの場所' = 'IconText'; 'コメント' = 'Comment' }
+
+# このツールが CSV に書いた値から、Excel 向けの ="..." と、先頭に足した空白を外す（Protect-ExcelText の逆）
+function ConvertFrom-ExcelText([string]$Text) {
+    if ($Text.Length -ge 3 -and $Text.StartsWith('="', [StringComparison]::Ordinal) -and $Text.EndsWith('"', [StringComparison]::Ordinal)) {
+        return $Text.Substring(2, $Text.Length - 3)
+    }
+    if ($Text.Length -gt 256 -and $Text.StartsWith(' ', [StringComparison]::Ordinal) -and
+        [string]::Equals((Protect-ExcelText $Text.Substring(1)), $Text, [StringComparison]::Ordinal)) {
+        return $Text.Substring(1)
+    }
+    return $Text
+}
+
+# 結果のフォルダの CSV を読む。Excel などが開いていても読めるように、書き込みと削除も共有して開く。
+# 見出しに Columns の列がなければ止める（Excel で保存し直して、文字コードや形が変わったものなど）
+function Read-ResultCsv([string]$Name, [string[]]$Columns) {
+    $file = $restoreDir.TrimEnd('\') + '\' + $Name
+    $hint = '{0} を読めません。Excel で保存し直したものは読めないことがあります: {1}' -f $Name, $file
+    $text = $null
+    try {
+        $stream = New-Object IO.FileStream((ConvertTo-LongPath $file), [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]'ReadWrite, Delete'))
+        try {
+            $reader = New-Object IO.StreamReader($stream, (New-Object Text.UTF8Encoding $false), $true)
+            $text = $reader.ReadToEnd()
+            $reader.Dispose()
+        } finally {
+            $stream.Dispose()
+        }
+    } catch {
+        Stop-WithError ('{0}（{1}）' -f $hint, (Get-ErrorText (Get-InnerException $_.Exception)))
+    }
+    $head = @(([regex]::Split($text, '\r?\n')[0]).Split(',') | ForEach-Object { $_.Trim().Trim('"') })
+    foreach ($column in $Columns) {
+        if ($head -notcontains $column) { Stop-WithError ('{0}（「{1}」の列がありません）' -f $hint, $column) }
+    }
+    return , @($text | ConvertFrom-Csv)
+}
+
+if ($restoring) {
+    if ($Path.Count -gt 0 -or $From.Count -gt 0 -or $To.Count -gt 0 -or $Exclude.Count -gt 0) {
+        Stop-WithError '-Restore のときは、-Path・-From・-To・-Exclude は指定できません'
+    }
+    if ($NoSave) { Stop-WithError '元に戻すときは -NoSave を使えません（今のファイルを控えられないため）' }
+    $restoreText = Remove-Quote $Restore
+    if ($restoreText.Contains('"')) { Stop-WithQuoteError '-Restore' $restoreText }
+    $restoreText = Expand-PathText $restoreText
+    if (-not $restoreText) { Stop-WithError '-Restore には、置き換えたときの結果のフォルダを指定してください' }
+    $restoreDir = Resolve-FullPath (Resolve-StartPath $restoreText)
+    if (-not [IO.Directory]::Exists((ConvertTo-LongPath $restoreDir))) {
+        Stop-WithError ((@(('-Restore のフォルダが見つかりません: {0}' -f $restoreDir)) + (Get-NetworkHint $restoreDir)) -join "`r`n")
+    }
+    $restoreBase = $restoreDir.TrimEnd('\') + '\'
+    if (-not [IO.File]::Exists((ConvertTo-LongPath ($restoreBase + 'shortcuts.csv'))) -or -not [IO.File]::Exists((ConvertTo-LongPath ($restoreBase + 'changes.csv')))) {
+        Stop-WithError ('置き換えたときの結果のフォルダではありません（shortcuts.csv と changes.csv がありません）: {0}' -f $restoreDir)
+    }
+    $shortcutRows = Read-ResultCsv 'shortcuts.csv' $ShortcutColumns
+    $changeRows   = Read-ResultCsv 'changes.csv' $ChangeColumns
+
+    # ショートカットごとの、置き換えた項目（項目の名前 → 置き換える前と後）
+    $changesOf = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($row in $changeRows) {
+        $key = $RestoreKeys[[string]$row.'項目']
+        if (-not $key) { continue }
+        $rowPath = ConvertFrom-ExcelText ([string]$row.'ショートカット')
+        if (-not $changesOf.ContainsKey($rowPath)) { $changesOf[$rowPath] = @{} }
+        $changesOf[$rowPath][$key] = @((ConvertFrom-ExcelText ([string]$row.'置き換える前')), (ConvertFrom-ExcelText ([string]$row.'置き換えた後')))
+    }
+    foreach ($row in $shortcutRows) {
+        if ([string]$row.'結果' -ne $StDone) { continue }
+        $rowPath = ConvertFrom-ExcelText ([string]$row.'ショートカット')
+        $before = @{
+            Target = (ConvertFrom-ExcelText ([string]$row.'リンク先')); Arguments = (ConvertFrom-ExcelText ([string]$row.'引数'))
+            WorkDir = (ConvertFrom-ExcelText ([string]$row.'作業フォルダ')); IconText = (ConvertFrom-ExcelText ([string]$row.'アイコンの場所'))
+            Comment = (ConvertFrom-ExcelText ([string]$row.'コメント'))
+        }
+        $after = @{}
+        foreach ($key in $before.Keys) { $after[$key] = $before[$key] }
+        if ($changesOf.ContainsKey($rowPath)) {
+            foreach ($key in $changesOf[$rowPath].Keys) { $after[$key] = $changesOf[$rowPath][$key][1] }
+        }
+        $restoreRows.Add([pscustomobject]@{
+            Path = $rowPath; Long = ''; Before = $before; After = $after; Source = (ConvertFrom-ExcelText ([string]$row.'控え'))
+            SourceFull = ''; Status = ''; Reason = ''; Result = ''; Note = ''; Backup = ''; Hash = ''; SourceBytes = $null
+        })
+    }
+}
 
 # -Path は、-File で起動すると配列を渡せないため、カンマ区切りの文字列も受け付ける。
 # カンマを含む名前のフォルダのため、全体が 1 つのフォルダかファイルとして存在するときは区切らない
@@ -420,7 +550,7 @@ foreach ($item in $Path) {
         if ($text) { $rootTexts.Add($text) }
     }
 }
-if ($rootTexts.Count -eq 0) { Stop-WithError '調べるフォルダかショートカットを -Path で指定してください' }
+if ($rootTexts.Count -eq 0 -and -not $restoring) { Stop-WithError '調べるフォルダかショートカットを -Path で指定してください' }
 
 $roots = New-Object 'System.Collections.Generic.List[object]'
 foreach ($text in $rootTexts) {
@@ -435,8 +565,8 @@ foreach ($text in $rootTexts) {
     if (-not $isFile -and -not $isDir) {
         Stop-WithError ((@(('フォルダかファイルが見つかりません: {0}' -f $rootFull)) + (Get-NetworkHint $rootFull)) -join "`r`n")
     }
-    if ($isFile -and -not $rootFull.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) {
-        Stop-WithError ('ショートカット（.lnk）ではありません: {0}' -f $rootFull)
+    if ($isFile -and -not (Test-ShortcutName $rootFull)) {
+        Stop-WithError ('ショートカット（.lnk か .url）ではありません: {0}' -f $rootFull)
     }
     if ($isDir) {
         # フォルダを中まで読めるかを確かめる（共有フォルダは、接続していないと読めない）
@@ -603,20 +733,23 @@ if (-not $NoSave) {
         $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
+        # 5.1 の Join-Path は \\?\ 付きのパスで例外になるので、外してから文字列でつなぐ
+        $baseDir = (ConvertTo-DisplayPath $baseDir).TrimEnd('\')
         $runName = Format-Invariant '{0}{1}_{2:yyyyMMdd_HHmmss}' $OutputPrefix $machineName $startTime
-        $runDir  = Join-Path $baseDir $runName
+        $runDir  = $baseDir + '\' + $runName
         # 中断や失敗のときはこのフォルダごと消すため、既存のフォルダと名前が重ならないようにする
         $suffix = 1
         while ([IO.Directory]::Exists((ConvertTo-LongPath $runDir)) -or [IO.File]::Exists((ConvertTo-LongPath $runDir))) {
             $suffix++
-            $runDir = Join-Path $baseDir ('{0}_{1}' -f $runName, $suffix)
+            $runDir = $baseDir + '\' + ('{0}_{1}' -f $runName, $suffix)
         }
         [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath $runDir))
     } catch {
         $reason = Get-ErrorText (Get-InnerException $_.Exception)
         $runDir = $null
-        # 置き換えるときは、元のファイルを控えられないため止める
+        # 置き換えるときと元に戻すときは、今のファイルを控えられないため止める
         if ($replacing) { Stop-WithError ('保存先に書き込めないため、置き換えずに止めました: {0}（{1}）' -f $baseDir, $reason) }
+        if ($restoring) { Stop-WithError ('保存先に書き込めないため、戻さずに止めました: {0}（{1}）' -f $baseDir, $reason) }
         $saveWarning = '保存先に書き込めないため、結果は保存しません: {0}（{1}）' -f $baseDir, $reason
         Write-Warning $saveWarning
     }
@@ -735,8 +868,59 @@ function Read-LinkStrings([byte[]]$Bytes) {
     return $values
 }
 
+# ファイルの中の、0 で終わる文字（Unicode か OS の既定の文字コード）を読む。範囲の外なら ''
+function Read-CString([byte[]]$Bytes, [long]$Pos, [bool]$Unicode) {
+    if ($Pos -le 0 -or $Pos -ge $Bytes.Length) { return '' }
+    $end = $Pos
+    if ($Unicode) {
+        while ($end + 1 -lt $Bytes.Length -and ($Bytes[$end] -ne 0 -or $Bytes[$end + 1] -ne 0)) { $end += 2 }
+        return [Text.Encoding]::Unicode.GetString($Bytes, [int]$Pos, [int]($end - $Pos))
+    }
+    while ($end -lt $Bytes.Length -and $Bytes[$end] -ne 0) { $end++ }
+    return $ansiEncoding.GetString($Bytes, [int]$Pos, [int]($end - $Pos))
+}
+
+# ショートカットのファイルの、リンク先の場所の情報（LinkInfo）から、リンク先のパスを読む。
+# WScript.Shell で正しく読めないショートカット（コメントが長すぎるものなど）のリンク先を知るために使う。
+# 共有フォルダ（CommonNetworkRelativeLink の名前と、後ろのパス）か、ドライブの場所（LocalBasePath と、後ろのパス）。読めなければ ''
+function Read-LinkInfoTarget([byte[]]$Bytes) {
+    try {
+        $flags = [BitConverter]::ToUInt32($Bytes, 0x14)
+        if (($flags -band 0x2) -eq 0) { return '' }
+        $info = [long]0x4C
+        if ($flags -band 0x1) { $info += 2 + [BitConverter]::ToUInt16($Bytes, [int]$info) }
+        if ($info + 0x1C -gt $Bytes.Length) { return '' }
+        $infoSize   = [BitConverter]::ToUInt32($Bytes, [int]$info)
+        $headerSize = [BitConverter]::ToUInt32($Bytes, [int]$info + 4)
+        $infoFlags  = [BitConverter]::ToUInt32($Bytes, [int]$info + 8)
+        if ($info + $infoSize -gt $Bytes.Length) { return '' }
+        $hasUnicode = $headerSize -ge 0x24
+        $suffix = ''
+        if ($hasUnicode) { $suffix = Read-CString $Bytes ($info + [BitConverter]::ToUInt32($Bytes, [int]$info + 32)) $true }
+        if (-not $suffix) { $suffix = Read-CString $Bytes ($info + [BitConverter]::ToUInt32($Bytes, [int]$info + 24)) $false }
+        if ($infoFlags -band 0x2) {
+            $cnrl = $info + [BitConverter]::ToUInt32($Bytes, [int]$info + 20)
+            if ($cnrl + 0x14 -gt $Bytes.Length) { return '' }
+            $netOffset = [BitConverter]::ToUInt32($Bytes, [int]$cnrl + 8)
+            $net = ''
+            if ($netOffset -gt 0x14 -and $cnrl + 0x18 -le $Bytes.Length) { $net = Read-CString $Bytes ($cnrl + [BitConverter]::ToUInt32($Bytes, [int]$cnrl + 20)) $true }
+            if (-not $net) { $net = Read-CString $Bytes ($cnrl + $netOffset) $false }
+            if (-not $net) { return '' }
+            if ($suffix) { return $net.TrimEnd('\') + '\' + $suffix }
+            return $net
+        }
+        if ($infoFlags -band 0x1) {
+            $base = ''
+            if ($hasUnicode) { $base = Read-CString $Bytes ($info + [BitConverter]::ToUInt32($Bytes, [int]$info + 28)) $true }
+            if (-not $base) { $base = Read-CString $Bytes ($info + [BitConverter]::ToUInt32($Bytes, [int]$info + 16)) $false }
+            return $base + $suffix
+        }
+    } catch { }
+    return ''
+}
+
 # サーバーそのもの（\\サーバー）の形か
-$serverOnlyRule = [Text.RegularExpressions.Regex]::new('^\\\\' + '(?!\.(?![^\\/:*?"<>|\s,]))' + '[^\\/:*?"<>|\s,]+\\?$', [Text.RegularExpressions.RegexOptions]'CultureInvariant')
+$serverOnlyRule =[Text.RegularExpressions.Regex]::new('^\\\\' + '(?!\.(?![^\\/:*?"<>|\s,]))' + '[^\\/:*?"<>|\s,]+\\?$', [Text.RegularExpressions.RegexOptions]'CultureInvariant')
 
 # 値の中の共有フォルダのサーバーを、書かれた順に集める（大文字と小文字だけが違うものは 1 つにまとめる）
 function Get-ServerList($Item) {
@@ -755,10 +939,16 @@ function Get-ServerList($Item) {
     return , $list
 }
 
+# 共有フォルダのパスを探すときの値。.url のリンク先は、file: の URL を共有フォルダのパスにしたもの
+function Get-MatchValue($Item, [string]$Key) {
+    if ($Key -eq 'Target' -and $Item.Kind -eq 'url') { return [string]$Item.UrlUnc }
+    return [string]$Item.($Key)
+}
+
 # 規則に最初に当たる項目と、文の中の位置を返す
 function Find-FirstMatch($Item, $PathRule, $TextRule) {
     foreach ($key in $FieldKeys) {
-        $value = [string]$Item.($key)
+        $value = Get-MatchValue $Item $key
         if (-not $value) { continue }
         $rule = if ($PathFields.ContainsKey($key)) { $PathRule } else { $TextRule }
         $found = $rule.Match($value)
@@ -787,6 +977,270 @@ function Get-ShowText([string]$Key, [string]$Text, [int]$Index) {
     return '（' + $FieldNames[$Key] + '）' + $shown
 }
 
+# UTF-7 の文字（.url の [InternetShortcut.W] の値）を読む・書く
+function ConvertFrom-Utf7([string]$Text) {
+    return [Text.Encoding]::UTF7.GetString([Text.Encoding]::ASCII.GetBytes($Text))
+}
+
+function ConvertTo-Utf7([string]$Text) {
+    return [Text.Encoding]::ASCII.GetString([Text.Encoding]::UTF7.GetBytes($Text))
+}
+
+# インターネット ショートカット（.url）を行に分けて読む。行ごとに、元のバイト列（書き換えない行は、そのまま書き戻す）と行の終わり、
+# 見出し、項目の名前と値を持つ。Windows は .url を OS の既定の文字コードで書く（UTF-16 と UTF-8 の BOM 付きのものも読む）。
+# [InternetShortcut] の見出しがなければ $null
+function Read-UrlDocument([byte[]]$Bytes) {
+    $doc = @{ Prefix = [byte[]]@(); Encoding = $ansiEncoding; Lines = ([System.Collections.Generic.List[object]]::new()) }
+    $pieces = [System.Collections.Generic.List[object]]::new()   # 行の中身のバイト列と、行の終わりのバイト列
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 0xFF -and $Bytes[1] -eq 0xFE) {
+        $doc.Prefix = [byte[]]@(0xFF, 0xFE)
+        $doc.Encoding = [Text.Encoding]::Unicode
+        $text = [Text.Encoding]::Unicode.GetString($Bytes, 2, $Bytes.Length - 2)
+        $i = 0
+        while ($i -lt $text.Length) {
+            $j = $text.IndexOfAny([char[]]"`r`n", $i)
+            if ($j -lt 0) {
+                $content = $text.Substring($i); $eol = ''; $i = $text.Length
+            } else {
+                $content = $text.Substring($i, $j - $i)
+                if ($text[$j] -eq "`r" -and $j + 1 -lt $text.Length -and $text[$j + 1] -eq "`n") { $eol = "`r`n"; $i = $j + 2 } else { $eol = [string]$text[$j]; $i = $j + 1 }
+            }
+            $pieces.Add(@([Text.Encoding]::Unicode.GetBytes($content), [Text.Encoding]::Unicode.GetBytes($eol)))
+        }
+    } else {
+        $start = 0
+        if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 0xEF -and $Bytes[1] -eq 0xBB -and $Bytes[2] -eq 0xBF) {
+            $doc.Prefix = [byte[]]@(0xEF, 0xBB, 0xBF)
+            $doc.Encoding = New-Object Text.UTF8Encoding $false
+            $start = 3
+        }
+        # OS の既定の文字コード（Shift_JIS など）でも UTF-8 でも、LF（0x0A）は 2 バイト目に現れないので、バイトのまま行に分ける
+        while ($start -lt $Bytes.Length) {
+            $lf = [Array]::IndexOf($Bytes, [byte]10, $start)
+            $next = if ($lf -lt 0) { $Bytes.Length } else { $lf + 1 }
+            $end  = if ($lf -lt 0) { $Bytes.Length } else { $lf }
+            if ($end -gt $start -and $Bytes[$end - 1] -eq 13) { $end-- }
+            $content = New-Object 'byte[]' ($end - $start)
+            [Array]::Copy($Bytes, $start, $content, 0, $content.Length)
+            $eol = New-Object 'byte[]' ($next - $end)
+            [Array]::Copy($Bytes, $end, $eol, 0, $eol.Length)
+            $pieces.Add(@($content, $eol))
+            $start = $next
+        }
+    }
+    $section = ''
+    $hasSection = $false
+    foreach ($piece in $pieces) {
+        $content = $doc.Encoding.GetString($piece[0])
+        $line = @{ Raw = [byte[]]$piece[0]; Eol = [byte[]]$piece[1]; Section = ''; Key = ''; Head = ''; Value = '' }
+        $trimmed = $content.Trim()
+        if ($trimmed.StartsWith('[') -and $trimmed.EndsWith(']')) {
+            $section = $trimmed.Substring(1, $trimmed.Length - 2).Trim().ToUpperInvariant()
+            if ($section -eq 'INTERNETSHORTCUT') { $hasSection = $true }
+        } else {
+            $eq = $content.IndexOf('=')
+            if ($eq -gt 0) {
+                $line.Section = $section
+                $line.Key     = $content.Substring(0, $eq).Trim()
+                $line.Head    = $content.Substring(0, $eq + 1)
+                $line.Value   = $content.Substring($eq + 1).Trim()
+            }
+        }
+        $doc.Lines.Add($line)
+    }
+    if (-not $hasSection) { return $null }
+    return $doc
+}
+
+# .url の項目の値（URL・IconFile・IconIndex）。[InternetShortcut.W]（UTF-7）があればそれを、なければ [InternetShortcut] の値を使う
+function Get-UrlValue($Doc, [string]$Key) {
+    $plain = $null
+    $ansi  = $null
+    $wide  = $null
+    foreach ($line in $Doc.Lines) {
+        if (-not $line.Key -or -not [string]::Equals($line.Key, $Key, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $kind = $UrlSections[$line.Section]
+        if ($kind -eq 'Plain' -and $null -eq $plain) { $plain = $line.Value }
+        elseif ($kind -eq 'Ansi' -and $null -eq $ansi) { $ansi = $line.Value }
+        elseif ($kind -eq 'Wide' -and $null -eq $wide) { $wide = ConvertFrom-Utf7 $line.Value }
+    }
+    if ($null -ne $wide) { return $wide }
+    if ($null -ne $plain) { return $plain }
+    if ($null -ne $ansi) { return $ansi }
+    return ''
+}
+
+# .url に値を書けるか。[InternetShortcut.W] の行がなく、ファイルの文字コードで書けない文字があれば書けない
+function Test-UrlWritable($Doc, [string]$Key, [string]$Value) {
+    foreach ($line in $Doc.Lines) {
+        if ($line.Key -and [string]::Equals($line.Key, $Key, [StringComparison]::OrdinalIgnoreCase) -and $UrlSections[$line.Section] -eq 'Wide') { return $true }
+    }
+    return [string]::Equals($Doc.Encoding.GetString($Doc.Encoding.GetBytes($Value)), $Value, [StringComparison]::Ordinal)
+}
+
+# .url の、リンク先とアイコンの場所の行を書き換えたバイト列を作る。NewValues は 項目の名前（URL・IconFile）→ 新しい値。
+# [InternetShortcut.W] の行は UTF-7 で、ほかの見出しの行はファイルの文字コードで書く。書き換えない行は、元のバイト列のまま
+function New-UrlBytes($Doc, [hashtable]$NewValues) {
+    $stream = New-Object IO.MemoryStream
+    $stream.Write($Doc.Prefix, 0, $Doc.Prefix.Length)
+    foreach ($line in $Doc.Lines) {
+        $raw = $line.Raw
+        if ($line.Key -and $UrlSections.ContainsKey($line.Section) -and $NewValues.ContainsKey($line.Key)) {
+            $value = [string]$NewValues[$line.Key]
+            if ($UrlSections[$line.Section] -eq 'Wide') { $value = ConvertTo-Utf7 $value }
+            $raw = $Doc.Encoding.GetBytes($line.Head + $value)
+        }
+        $stream.Write($raw, 0, $raw.Length)
+        $stream.Write($line.Eol, 0, $line.Eol.Length)
+    }
+    return , $stream.ToArray()
+}
+
+# file: のリンク先を、共有フォルダのパス（\\サーバー\共有\…）として読む。共有フォルダを指していなければ $null。
+# Windows は共有フォルダのパスを file://サーバー/共有/… の形で書く。/ の数が違うもの（file:////サーバー/…）、\ で区切ったもの、
+# 文字を %E5%96%B6 のような形で書いたものも読む。Starts と Ends は URL の中の区切りごとの位置、Sep はサーバーの後ろの区切りの文字
+function ConvertFrom-FileUrl([string]$Url) {
+    if (-not $Url.StartsWith('file:', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $i = 5
+    $slashes = 0
+    while ($i -lt $Url.Length -and ($Url[$i] -eq '/' -or $Url[$i] -eq '\')) { $i++; $slashes++ }
+    if ($slashes -lt 2) { return $null }
+    $end = $Url.IndexOfAny([char[]]'?#', $i)
+    if ($end -lt 0) { $end = $Url.Length }
+    $starts = [System.Collections.Generic.List[int]]::new()
+    $ends   = [System.Collections.Generic.List[int]]::new()
+    $parts  = [System.Collections.Generic.List[string]]::new()
+    $sep = '/'
+    $pos = $i
+    while ($true) {
+        $next = $Url.IndexOfAny([char[]]'/\', $pos)
+        if ($next -lt 0 -or $next -gt $end) { $next = $end }
+        if ($starts.Count -eq 0 -and $next -lt $end) { $sep = [string]$Url[$next] }
+        $starts.Add($pos)
+        $ends.Add($next)
+        $part = $Url.Substring($pos, $next - $pos)
+        try { $part = [Uri]::UnescapeDataString($part) } catch { }
+        $parts.Add($part)
+        if ($next -ge $end) { break }
+        $pos = $next + 1
+    }
+    if (-not $serverRule.IsMatch($parts[0]) -or $parts[0] -eq '.') { return $null }
+    # file://localhost/C:/… は、この PC のドライブ
+    if ($parts.Count -ge 2 -and $parts[1] -match '^[A-Za-z][:|]$') { return $null }
+    return @{ Unc = ('\\' + ($parts -join '\')); Starts = $starts; Ends = $ends; Sep = $sep }
+}
+
+# file: のリンク先の、-From に当たった部分（サーバー、または サーバー\共有…）を -To に置き換える。後ろは元の書き方のまま。
+# Matched は、共有フォルダのパスにしたリンク先で -From に当たった文字（\\サーバー\共有）
+function Get-NewFileUrl([string]$Url, $Parsed, [string]$Matched) {
+    $count = $Matched.Substring(2).Split('\').Count
+    return $Url.Substring(0, $Parsed.Starts[0]) + $toSpec.Body.Replace('\', $Parsed.Sep) + $Url.Substring($Parsed.Ends[$count - 1])
+}
+
+# 読んだショートカットの値の入れ物。Error は読めない理由、Broken は置き換えられない理由（WScript.Shell で正しく読み書きできないもの）
+function New-ReadResult {
+    return @{
+        Error = ''; Broken = ''; Target = ''; TargetFromEnv = $false; Arguments = ''; WorkDir = ''; IconPath = ''; IconIndex = '0'; Comment = ''
+        UrlUnc = ''; Parsed = $null; Doc = $null
+    }
+}
+
+# ショートカット（.lnk）の 5 つの項目を読む。WScript.Shell で正しく読めないもの（コメントか作業フォルダが長すぎるものなど）は、
+# リンク先をファイルの中（LinkInfo）から読み、Broken に置き換えられない理由を入れる（ファイルの中からも読めなければ Error）
+function Read-LinkValues([string]$Display, [byte[]]$Bytes) {
+    $result = New-ReadResult
+    # WScript.Shell は、形式の違うファイルもエラーにせず空の値を返すため、先頭を自分で確かめる
+    $valid = $Bytes.Length -ge 0x4C
+    for ($k = 0; $k -lt $LinkHeader.Length -and $valid; $k++) { $valid = $Bytes[$k] -eq $LinkHeader[$k] }
+    if (-not $valid) { $result.Error = 'ショートカットの形式ではありません'; return $result }
+    $strings = Read-LinkStrings $Bytes
+    if ($null -eq $strings) { $result.Error = 'ショートカットの中身を読めません（形式が正しくありません）'; return $result }
+    try {
+        if (Test-ShortEnough $Display) {
+            $link = $shell.CreateShortcut($Display)
+        } else {
+            [IO.File]::WriteAllBytes($tempLink, $Bytes)
+            $link = $shell.CreateShortcut($tempLink)
+        }
+        $target = [string]$link.TargetPath
+        $wshArguments = [string]$link.Arguments
+        $wshWorkDir = [string]$link.WorkingDirectory
+        $wshIcon = Split-IconLocation ([string]$link.IconLocation)
+        $wshComment = [string]$link.Description
+    } catch {
+        $result.Error = Get-ErrorText (Get-InnerException $_.Exception)
+        return $result
+    }
+    # WScript.Shell が読んだ値がファイルの中身と合わないときは、リンク先も正しく読めていないおそれがある。
+    # コメントの「@」で始まる値は、WScript.Shell が訳した文に変えて返すので比べない。
+    # リンク先がファイルのパスでないもの（リンク先が空）は、WScript.Shell がほかの項目も空で返すことがあるので比べない
+    # （項目はファイルから読んだ値を使う）
+    $wrongReason = $null
+    if ($strings.Comment.Length -gt $MaxLength['Comment']) { $wrongReason = 'コメント' }
+    elseif ($strings.WorkDir.Length -gt $MaxLength['WorkDir']) { $wrongReason = '作業フォルダ' }
+    elseif ($target -and (-not [string]::Equals($wshArguments, $strings.Arguments, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($wshWorkDir, $strings.WorkDir, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($wshIcon[0], $strings.IconPath, [StringComparison]::Ordinal) -or $wshIcon[1] -ne $strings.IconIndex -or
+        (-not $strings.Comment.StartsWith('@') -and -not [string]::Equals($wshComment, $strings.Comment, [StringComparison]::Ordinal)))) {
+        $wrongReason = ''
+    }
+    if ($null -ne $wrongReason) {
+        $detail = if ($wrongReason) { '{0}が {1} 文字を超えるため、Windows の部品（WScript.Shell）で正しく読み書きできません' -f $wrongReason, $MaxLength[$(if ($wrongReason -eq 'コメント') { 'Comment' } else { 'WorkDir' })] }
+                  else { 'Windows の部品（WScript.Shell）で読んだ値が、ファイルの中身と合いません（ほかのツールで作った、長すぎる項目があるものなど）' }
+        # リンク先は、ファイルの中の場所の情報から読む
+        $target = Read-LinkInfoTarget $Bytes
+        if (-not $target -and $serverOnlyRule.IsMatch($strings.EnvTarget)) {
+            $target = $strings.EnvTarget.TrimEnd('\')
+            $result.TargetFromEnv = $true
+        }
+        if (-not $target) { $result.Error = $detail + '。リンク先をファイルの中からも読めません'; return $result }
+        $result.Broken = $detail + '。置き換えられないので、エクスプローラーのプロパティで直してください'
+    } elseif (-not $target -and $serverOnlyRule.IsMatch($strings.EnvTarget)) {
+        # サーバーそのもの（\\192.168.1.10）を指すショートカットは、WScript.Shell ではリンク先が空になるため、ファイルから読んだ名前を使う
+        $target = $strings.EnvTarget.TrimEnd('\')
+        $result.TargetFromEnv = $true
+    }
+    $result.Target    = $target
+    $result.Arguments = $strings.Arguments
+    $result.WorkDir   = $strings.WorkDir
+    $result.IconPath  = $strings.IconPath
+    $result.IconIndex = $strings.IconIndex
+    $result.Comment   = $strings.Comment
+    return $result
+}
+
+# インターネット ショートカット（.url）のリンク先・アイコンの場所・アイコンの番号を読む。
+# リンク先が file: で共有フォルダを指していれば、共有フォルダのパスにしたもの（UrlUnc）も入れる
+function Read-UrlValues([byte[]]$Bytes) {
+    $result = New-ReadResult
+    $doc = $null
+    try { $doc = Read-UrlDocument $Bytes } catch { }
+    if ($null -eq $doc) { $result.Error = 'インターネット ショートカット（.url）の形式ではありません（[InternetShortcut] の見出しがありません）'; return $result }
+    $result.Doc      = $doc
+    $result.Target   = Get-UrlValue $doc 'URL'
+    $result.IconPath = Get-UrlValue $doc 'IconFile'
+    $index = Get-UrlValue $doc 'IconIndex'
+    if ($index) { $result.IconIndex = $index }
+    $parsed = ConvertFrom-FileUrl $result.Target
+    if ($parsed) {
+        $result.Parsed = $parsed
+        $result.UrlUnc = $parsed.Unc
+    }
+    return $result
+}
+
+# ショートカット（.lnk か .url）を読む
+function Read-ShortcutValues([string]$Display, [byte[]]$Bytes) {
+    if (Test-UrlName $Display) { return Read-UrlValues $Bytes }
+    return Read-LinkValues $Display $Bytes
+}
+
+# 読んだ値のアイコンの場所（パス,番号）。アイコンの場所がなければ ''
+function Get-IconText($Read) {
+    if ($Read.IconPath) { return $Read.IconPath + ',' + $Read.IconIndex }
+    return ''
+}
+
 # ショートカットを読み、共有フォルダを指していれば一覧に加える。読めないときは skipped に残す
 function Add-Shortcut($Entry) {
     $display = ConvertTo-DisplayPath $Entry.FullName
@@ -804,74 +1258,28 @@ function Add-Shortcut($Entry) {
         Add-SkipError (Get-InnerException $_.Exception) $display
         return
     }
-    # WScript.Shell は、形式の違うファイルもエラーにせず空の値を返すため、先頭を自分で確かめる
-    $valid = $bytes.Length -ge 0x4C
-    for ($k = 0; $k -lt $LinkHeader.Length -and $valid; $k++) { $valid = $bytes[$k] -eq $LinkHeader[$k] }
-    if (-not $valid) {
-        Add-Skip '読めないショートカット' $display 'ショートカットの形式ではありません'
+    $isUrl = Test-UrlName $display
+    $read = Read-ShortcutValues $display $bytes
+    if ($read.Error) {
+        Add-Skip '読めないショートカット' $display $read.Error
         return
-    }
-    $strings = Read-LinkStrings $bytes
-    if ($null -eq $strings) {
-        Add-Skip '読めないショートカット' $display 'ショートカットの中身を読めません（形式が正しくありません）'
-        return
-    }
-    $short = Test-ShortEnough $display
-    try {
-        if ($short) {
-            $link = $shell.CreateShortcut($display)
-        } else {
-            [IO.File]::WriteAllBytes($tempLink, $bytes)
-            $link = $shell.CreateShortcut($tempLink)
-        }
-        $target = [string]$link.TargetPath
-        $wshArguments = [string]$link.Arguments
-        $wshWorkDir = [string]$link.WorkingDirectory
-        $wshIcon = Split-IconLocation ([string]$link.IconLocation)
-        $wshComment = [string]$link.Description
-    } catch {
-        Add-Skip '読めないショートカット' $display (Get-ErrorText (Get-InnerException $_.Exception))
-        return
-    }
-    # WScript.Shell が読んだ値がファイルの中身と合わないときは、リンク先も正しく読めていないおそれがあるため、調べない。
-    # コメントの「@」で始まる値は、WScript.Shell が訳した文に変えて返すので比べない。
-    # リンク先がファイルのパスでないもの（リンク先が空）は、WScript.Shell がほかの項目も空で返すことがあるので比べない
-    # （項目はファイルから読んだ値を使う）
-    $wrongReason = $null
-    if ($strings.Comment.Length -gt $MaxLength['Comment']) { $wrongReason = 'コメント' }
-    elseif ($strings.WorkDir.Length -gt $MaxLength['WorkDir']) { $wrongReason = '作業フォルダ' }
-    elseif ($target -and (-not [string]::Equals($wshArguments, $strings.Arguments, [StringComparison]::Ordinal) -or
-        -not [string]::Equals($wshWorkDir, $strings.WorkDir, [StringComparison]::Ordinal) -or
-        -not [string]::Equals($wshIcon[0], $strings.IconPath, [StringComparison]::Ordinal) -or $wshIcon[1] -ne $strings.IconIndex -or
-        (-not $strings.Comment.StartsWith('@') -and -not [string]::Equals($wshComment, $strings.Comment, [StringComparison]::Ordinal)))) {
-        $wrongReason = ''
-    }
-    if ($null -ne $wrongReason) {
-        $detail = if ($wrongReason) { '{0}が {1} 文字を超えるため、Windows の部品（WScript.Shell）で正しく読めません' -f $wrongReason, $MaxLength[$(if ($wrongReason -eq 'コメント') { 'Comment' } else { 'WorkDir' })] }
-                  else { 'Windows の部品（WScript.Shell）で読んだ値が、ファイルの中身と合いません（ほかのツールで作った、長すぎる項目があるものなど）' }
-        Add-Skip '読めないショートカット' $display $detail
-        return
-    }
-    # サーバーそのもの（\\192.168.1.10）を指すショートカットは、WScript.Shell ではリンク先が空になるため、ファイルから読んだ名前を使う
-    $targetFromEnv = $false
-    if (-not $target -and $serverOnlyRule.IsMatch($strings.EnvTarget)) {
-        $target = $strings.EnvTarget.TrimEnd('\')
-        $targetFromEnv = $true
     }
     $script:linkTotal++
-    $values = @{ Target = $target; Arguments = $strings.Arguments; WorkDir = $strings.WorkDir; IconPath = $strings.IconPath; Comment = $strings.Comment }
-    $servers = Get-ServerList $values
+    # 共有フォルダのパスを探す値。.url のリンク先は、file: の URL を共有フォルダのパスにしたもの
+    $matchValues = @{ Target = $(if ($isUrl) { $read.UrlUnc } else { $read.Target }); Arguments = $read.Arguments; WorkDir = $read.WorkDir; IconPath = $read.IconPath; Comment = $read.Comment }
+    $servers = Get-ServerList $matchValues
     if ($servers.Count -eq 0) { return }
     # 一覧に出すものだけ、記録を作る（何万件も回るため、共有フォルダを指さないものには作らない）
     $item = [pscustomobject]@{
-        Path = $display; Long = (ConvertTo-LongPath $display); Short = $short; TargetFromEnv = $targetFromEnv
+        Path = $display; Long = (ConvertTo-LongPath $display); Short = (Test-ShortEnough $display); TargetFromEnv = $read.TargetFromEnv
+        Kind = $(if ($isUrl) { 'url' } else { 'lnk' }); UrlUnc = $read.UrlUnc; NewUnc = ''; Doc = $read.Doc; Broken = $read.Broken
         Time = $Entry.LastWriteTime; ReadOnly = (($Entry.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0)
         Hash = [BitConverter]::ToString($sha256.ComputeHash($bytes))
-        Target = $target; Arguments = $strings.Arguments; WorkDir = $strings.WorkDir; IconPath = $strings.IconPath; IconIndex = $strings.IconIndex; Comment = $strings.Comment
-        IconText = $(if ($strings.IconPath) { $strings.IconPath + ',' + $strings.IconIndex } else { '' })
+        Target = $read.Target; Arguments = $read.Arguments; WorkDir = $read.WorkDir; IconPath = $read.IconPath; IconIndex = $read.IconIndex; Comment = $read.Comment
+        IconText = (Get-IconText $read)
         Servers = $null; ServerText = ''; FirstServer = ''; Show = ''; ShowNew = ''
         New = @{}; Changes = [System.Collections.Generic.List[object]]::new()
-        Status = ''; Result = ''; Note = ''; Backup = ''; Roots = [System.Collections.Generic.List[string]]::new()
+        Status = ''; Result = ''; Note = $read.Broken; Backup = ''; Roots = [System.Collections.Generic.List[string]]::new()
     }
     $item.Servers = $servers
     $item.ServerText = $servers -join ', '
@@ -883,9 +1291,20 @@ function Add-Shortcut($Entry) {
         if ($replacing) {
             foreach ($key in $FieldKeys) {
                 $old = [string]$item.($key)
-                $rule = if ($PathFields.ContainsKey($key)) { $fromPathRule } else { $fromTextRule }
                 $new = $old
-                if ($old) { $new = $rule.Replace($old, $replacement) }
+                if ($isUrl -and $key -eq 'Target') {
+                    # .url のリンク先は、共有フォルダのパスにして -From に当たるかを見て、当たった部分だけを URL の中で置き換える
+                    if ($item.UrlUnc) {
+                        $found = $fromPathRule.Match($item.UrlUnc)
+                        if ($found.Success) {
+                            $item.NewUnc = $fromPathRule.Replace($item.UrlUnc, $replacement)
+                            $new = Get-NewFileUrl $old $read.Parsed $found.Value
+                        }
+                    }
+                } elseif ($old) {
+                    $rule = if ($PathFields.ContainsKey($key)) { $fromPathRule } else { $fromTextRule }
+                    $new = $rule.Replace($old, $replacement)
+                }
                 $item.New[$key] = $new
                 if (-not [string]::Equals($old, $new, [StringComparison]::Ordinal)) {
                     $before = $old
@@ -995,7 +1414,8 @@ function Test-ServerReach([string]$Server) {
 function Get-NewRoots($Item) {
     $list = New-Object 'System.Collections.Generic.List[string]'
     foreach ($change in $Item.Changes) {
-        $value = [string]$Item.New[$change.Key]
+        # .url のリンク先は、共有フォルダのパスにしたもの
+        $value = if ($change.Key -eq 'Target' -and $Item.Kind -eq 'url') { [string]$Item.NewUnc } else { [string]$Item.New[$change.Key] }
         $rule = if ($PathFields.ContainsKey($change.Key)) { $pathServerRule } else { $textServerRule }
         foreach ($found in $rule.Matches($value)) {
             if (-not [string]::Equals($found.Groups[2].Value, $toSpec.Server, [StringComparison]::OrdinalIgnoreCase)) { continue }
@@ -1012,7 +1432,7 @@ function Get-NewRoots($Item) {
 # 止めたあとの片付けと結果の保存は、finally で行う
 $ctrlCSaved = $null   # 変える前の TreatControlCAsInput（変えていないときは $null）
 function Enable-CtrlCInput {
-    if (-not $replacing -or $null -ne $script:ctrlCSaved) { return }
+    if (-not ($replacing -or $restoring) -or $null -ne $script:ctrlCSaved) { return }
     try {
         if ([Console]::IsInputRedirected) { return }
         $saved = [Console]::TreatControlCAsInput
@@ -1085,8 +1505,8 @@ function Test-SameBytes([byte[]]$A, [byte[]]$B) {
     return $true
 }
 
-# ファイルを元の内容に戻す（属性とアクセス権を変えないよう、開いて書き直す）
-function Restore-Bytes([string]$LongPath, [byte[]]$Bytes) {
+# ファイルの中身を書き直す（属性とアクセス権を変えないよう、今のファイルを開いて書く）
+function Write-FileBytes([string]$LongPath, [byte[]]$Bytes) {
     $stream = New-Object IO.FileStream($LongPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
     try {
         $stream.Write($Bytes, 0, $Bytes.Length)
@@ -1170,12 +1590,13 @@ function Write-Line([string]$Text) {
 }
 
 # 一覧の表を足す。保存するときは、画面には先頭の分だけを出す（保存しないときは、ほかに見る場所がないためすべて）
+$tableFile = if ($restoring) { 'restored.csv' } else { 'shortcuts.csv' }
 function Write-Table([string]$Header, [string[]]$Rows) {
     Write-Line $Header
     for ($k = 0; $k -lt $Rows.Count; $k++) {
         $lines.Add($Rows[$k])
         if ($k -lt $ScreenRows -or -not $runDir) { Write-Host $Rows[$k] }
-        elseif ($k -eq $ScreenRows) { Write-Host (Format-Invariant '（ほか {0:N0} 件は shortcuts.csv を参照してください）' ($Rows.Count - $ScreenRows)) }
+        elseif ($k -eq $ScreenRows) { Write-Host (Format-Invariant '（ほか {0:N0} 件は {1} を参照してください）' ($Rows.Count - $ScreenRows) $tableFile) }
     }
 }
 
@@ -1185,6 +1606,340 @@ function Get-ColumnWidth([string[]]$Values, [int]$Min, [int]$Max) {
     foreach ($value in $Values) { $width = [math]::Max($width, (Get-DisplayWidth $value)) }
     return [math]::Min($width, $Max)
 }
+
+#region 元に戻す（-Restore のときは、ここで終わる）
+
+$RestoreOrder = @{ $RsPlan = 0; $RsAlready = 1; $RsCannot = 2 }
+$RestoreNames = @{ Target = 'リンク先'; Arguments = '引数'; WorkDir = '作業フォルダ'; IconText = 'アイコンの場所'; Comment = 'コメント' }
+$restoreStarted = $false
+$restoreSorted  = @()
+
+# 読んだショートカットの 5 つの項目（shortcuts.csv と同じ形。アイコンの場所は パス,番号）
+function ConvertTo-ValueSet($Read) {
+    return @{ Target = $Read.Target; Arguments = $Read.Arguments; WorkDir = $Read.WorkDir; IconText = (Get-IconText $Read); Comment = $Read.Comment }
+}
+
+# 5 つの項目のうち、違うものの名前。パス（リンク先・作業フォルダ・アイコンの場所）は大文字と小文字を区別しない
+function Get-ValueDiff($Actual, $Expected) {
+    $names = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($key in 'Target', 'Arguments', 'WorkDir', 'IconText', 'Comment') {
+        $isPath = $key -ne 'Arguments' -and $key -ne 'Comment'
+        if (-not (Test-SameValue ([string]$Expected[$key]) ([string]$Actual[$key]) $isPath)) { $names.Add($RestoreNames[$key]) }
+    }
+    return , $names.ToArray()
+}
+
+function Set-RestoreCannot($Entry, [string]$Reason, [string]$Note) {
+    $Entry.Status = $RsCannot
+    $Entry.Reason = $Reason
+    $Entry.Note   = $Note
+}
+
+# 元に戻せるかを確かめる。控えが置き換える前の値どおりで、今のショートカットが置き換えた後の値のままなら「戻す」。
+# 今のショートカットが置き換える前の値なら「すでに戻っている」。それ以外は、理由を付けて「戻せない」
+function Set-RestorePlan($Entry) {
+    if (-not (Test-ShortcutName $Entry.Path) -or -not ($Entry.Path -match '^([A-Za-z]:\\|\\\\)')) {
+        Set-RestoreCannot $Entry 'ショートカットではない' ('ショートカット（.lnk か .url）のパスではありません: ' + $Entry.Path)
+        return
+    }
+    $Entry.Long = ConvertTo-LongPath $Entry.Path
+    # 控えは、結果のフォルダの backup の中のファイルだけを読む
+    if (-not $Entry.Source.StartsWith('backup\', [StringComparison]::OrdinalIgnoreCase) -or $Entry.Source.Contains('..') -or $Entry.Source.Contains('/')) {
+        Set-RestoreCannot $Entry '控えがない' ('控えの場所が正しくありません: ' + $Entry.Source)
+        return
+    }
+    $Entry.SourceFull = $restoreBase + $Entry.Source
+    $sourceLong = ConvertTo-LongPath $Entry.SourceFull
+    if (-not [IO.File]::Exists($sourceLong)) {
+        Set-RestoreCannot $Entry '控えがない' ('控えが見つかりません: ' + $Entry.SourceFull)
+        return
+    }
+    try {
+        $sourceBytes = Read-FileBytes $sourceLong
+    } catch {
+        Set-RestoreCannot $Entry '控えを読めない' ('控えを読めません: ' + (Get-ErrorText (Get-InnerException $_.Exception)))
+        return
+    }
+    $sourceRead = Read-ShortcutValues $Entry.SourceFull $sourceBytes
+    if ($sourceRead.Error) {
+        Set-RestoreCannot $Entry '控えの中身が違う' ('控えをショートカットとして読めません: ' + $sourceRead.Error)
+        return
+    }
+    $diff = Get-ValueDiff (ConvertTo-ValueSet $sourceRead) $Entry.Before
+    if ($diff.Count -gt 0) {
+        Set-RestoreCannot $Entry '控えの中身が違う' ('控えの中身が、置き換える前の値（shortcuts.csv）と合いません（{0}）' -f ($diff -join '・'))
+        return
+    }
+    $Entry.SourceBytes = $sourceBytes
+    # 今のショートカット
+    $info = $null
+    try { $info = New-Object IO.FileInfo $Entry.Long } catch { }
+    if ($null -eq $info -or -not $info.Exists) {
+        Set-RestoreCannot $Entry 'ショートカットがない' 'ショートカットが見つかりません（消されたか、名前や場所が変わりました）'
+        return
+    }
+    try {
+        $bytes = Read-FileBytes $Entry.Long
+    } catch {
+        $ex = Get-InnerException $_.Exception
+        $reason = if ($ex -is [UnauthorizedAccessException]) { 'アクセスが拒否されました' } else { Get-ErrorText $ex }
+        Set-RestoreCannot $Entry '読めない' ('今のショートカットを読めません: ' + $reason)
+        return
+    }
+    $Entry.Hash = [BitConverter]::ToString($sha256.ComputeHash($bytes))
+    $current = Read-ShortcutValues $Entry.Path $bytes
+    if ($current.Error) {
+        Set-RestoreCannot $Entry '読めない' ('今のショートカットを読めません: ' + $current.Error)
+        return
+    }
+    $currentSet = ConvertTo-ValueSet $current
+    $diffAfter = Get-ValueDiff $currentSet $Entry.After
+    if ($diffAfter.Count -gt 0) {
+        if ((Get-ValueDiff $currentSet $Entry.Before).Count -eq 0) {
+            $Entry.Status = $RsAlready
+            return
+        }
+        # 置き換えた後に手で直したもの・もう一度置き換えたものなどは、その変更を消さないよう戻さない
+        Set-RestoreCannot $Entry '置き換えた後に変わった' ('置き換えた後に変わったため、戻しません（{0}）' -f ($diffAfter -join '・'))
+        return
+    }
+    if (($info.Attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+        Set-RestoreCannot $Entry '読み取り専用' '読み取り専用のファイルです'
+        return
+    }
+    try {
+        $probe = New-Object IO.FileStream($Entry.Long, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, ([IO.FileShare]'ReadWrite, Delete'))
+        $probe.Dispose()
+    } catch {
+        $ex = Get-InnerException $_.Exception
+        if ($ex -is [UnauthorizedAccessException]) { Set-RestoreCannot $Entry '書き込む権限がない' '書き込む権限がありません' }
+        else { Set-RestoreCannot $Entry '書き込めない' ('ファイルを書き込み用に開けません: ' + (Get-ErrorText $ex)) }
+        return
+    }
+    $Entry.Status = $RsPlan
+}
+
+function Save-RestoreResult {
+    if (-not $runDir) { return }
+    try {
+        [IO.File]::WriteAllLines((ConvertTo-LongPath ($runDir + '\summary.txt')), [string[]]$lines, $Utf8Bom)
+        $rows = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($entry in $restoreSorted) { $rows.Add([object[]]@($entry.Path, $entry.Result, $entry.Note, $entry.SourceFull, $entry.Backup)) }
+        Save-Csv (ConvertTo-LongPath ($runDir + '\restored.csv')) $RestoreColumns $rows
+    } catch {
+        $script:saveError = Get-ErrorText (Get-InnerException $_.Exception)
+    }
+}
+
+if ($restoring) {
+    try {
+        Enable-CtrlCInput
+        $total = $restoreRows.Count
+        for ($k = 0; $k -lt $total; $k++) {
+            Stop-IfCtrlC
+            if ($sw.ElapsedMilliseconds -ge $nextProgress) {
+                Write-Progress -Activity $ToolTitle -Status (Format-Invariant '元に戻せるかを確かめています: {0:N0} / {1:N0} 件' $k $total) -CurrentOperation $restoreRows[$k].Path
+                $nextProgress = $sw.ElapsedMilliseconds + $ProgressMs
+            }
+            Set-RestorePlan $restoreRows[$k]
+        }
+        Write-Progress -Activity $ToolTitle -Completed
+        $planElapsed = $sw.Elapsed
+
+        # 予定・パスの順に並べる
+        $restoreArray = $restoreRows.ToArray()
+        $keys = New-Object 'string[]' $restoreArray.Count
+        for ($k = 0; $k -lt $restoreArray.Count; $k++) { $keys[$k] = [string]$RestoreOrder[$restoreArray[$k].Status] + "`0" + (Get-SortText $restoreArray[$k].Path) }
+        $restoreSorted = Get-SortedList $keys $restoreArray
+        foreach ($entry in $restoreSorted) {
+            if ($entry.Status -eq $RsAlready) { $entry.Result = $RsAlready }
+            elseif ($entry.Status -eq $RsCannot) { $entry.Result = $RsCannot }
+        }
+
+        Write-Line (Format-Invariant '{0} (Update-ShortcutTarget {1})' $ToolTitle $ScriptVersion)
+        Write-Line ('元に戻す: {0}' -f $restoreDir)
+        Write-Line (Format-Invariant '{0:yyyy-MM-dd HH:mm:ss}   {1}（管理者: {2}）' $startTime $machineName $(if ($isAdmin) { 'はい' } else { 'いいえ' }))
+        Write-Line (Format-Invariant '置き換えたショートカット {0:N0} 件  所要 {1}' $total (Format-Duration $planElapsed))
+        Write-Line ''
+        Write-Line '■ 元に戻す予定'
+        if ($total -eq 0) {
+            Write-Line '    （置き換えたショートカットはありません）'
+        } else {
+            $planTexts = @(foreach ($entry in $restoreSorted) { if ($entry.Status -eq $RsCannot) { '{0}（{1}）' -f $RsCannot, $entry.Reason } else { $entry.Status } })
+            $widthStatus = Get-ColumnWidth $planTexts 4 40
+            $rows = @(for ($k = 0; $k -lt $restoreSorted.Count; $k++) { ' ' + (Format-Column $planTexts[$k] $widthStatus $false) + '  ' + $restoreSorted[$k].Path })
+            Write-Table (' ' + (Format-Column '予定' $widthStatus $false) + '  ショートカット') $rows
+        }
+
+        $plan = @($restoreSorted | Where-Object { $_.Status -eq $RsPlan })
+        $alreadyCount = @($restoreSorted | Where-Object { $_.Status -eq $RsAlready }).Count
+        $cannotKinds = [ordered]@{}
+        foreach ($entry in $restoreSorted) {
+            if ($entry.Status -ne $RsCannot) { continue }
+            if ($cannotKinds.Contains($entry.Reason)) { $cannotKinds[$entry.Reason]++ } else { $cannotKinds[$entry.Reason] = 1 }
+        }
+        $cannotCount = 0
+        foreach ($value in $cannotKinds.Values) { $cannotCount += $value }
+        Write-Line ''
+        if ($plan.Count -gt 0) { Write-Line (Format-Invariant '戻すショートカット {0:N0} 件' $plan.Count) }
+        if ($alreadyCount -gt 0) { Write-Line (Format-Invariant 'すでに戻っているショートカット {0:N0} 件' $alreadyCount) }
+        if ($cannotCount -gt 0) {
+            $cannotParts = @(foreach ($name in $cannotKinds.Keys) { Format-Invariant '{0} {1:N0} 件' $name $cannotKinds[$name] })
+            Write-Line (Format-Invariant '戻せないショートカット {0:N0} 件（{1}）' $cannotCount ($cannotParts -join '・'))
+        }
+        if (-not $isAdmin -and $cannotKinds.Contains('書き込む権限がない')) {
+            Write-Line '※ 管理者として実行すると、戻せるものがあります（パブリックのデスクトップなど）'
+        }
+
+        if ($plan.Count -eq 0) {
+            Write-Line '戻すショートカットはありません'
+        } else {
+            Write-Line '今のファイルは、保存先の backup フォルダに控えます'
+            $answer = 'Y'
+            if (-not $Force) {
+                # 画面のない実行で、確認待ちのまま止まり続けないようにする
+                $cannotAsk = '確認できないため、戻さずに止めました。確認せずに戻すときは -Force を付けてください'
+                if (-not [Environment]::UserInteractive) { Stop-WithError $cannotAsk }
+                # 確認を待つ間は、通常の Ctrl+C に戻す（キーの入力として受け取ると、Read-Host に Ctrl+C の文字が入るため）
+                Stop-IfCtrlC
+                Disable-CtrlCInput
+                $answer = ''
+                $asking = $true
+                while ($answer -notmatch '^[YyNnＹｙＮｎ]') {
+                    # -NonInteractive で起動されていると、Read-Host は英語のエラーで止まる
+                    try { $answer = Read-Host '元に戻しますか？ [Y] はい  [N] いいえ' } catch { Stop-WithError $cannotAsk }
+                    if ($null -eq $answer) { Stop-WithError $cannotAsk }   # 入力が終わっている（リダイレクトされた入力の終わり）
+                    $answer = $answer.Trim()
+                }
+                $asking = $false
+            }
+            if ($answer -match '^[NnＮｎ]') {
+                $answeredNo = $true
+                foreach ($entry in $plan) { $entry.Result = $RsNo }
+                Write-Line '戻しませんでした'
+            } else {
+                Enable-CtrlCInput
+                $restoreStarted = $true
+                $restoreWatch = [Diagnostics.Stopwatch]::StartNew()
+                $doneCount = 0
+                $failCount = 0
+                $backupNumber = 0
+                foreach ($entry in $plan) {
+                    # 押されていたら、ここ（前のショートカットを書き終えた後）で止める
+                    Stop-IfCtrlC
+                    if ($sw.ElapsedMilliseconds -ge $nextProgress) {
+                        Write-Progress -Activity $ToolTitle -Status (Format-Invariant '元に戻しています: {0:N0} / {1:N0} 件' ($doneCount + $failCount) $plan.Count) -CurrentOperation $entry.Path
+                        $nextProgress = $sw.ElapsedMilliseconds + $ProgressMs
+                    }
+                    try {
+                        $bytes = Read-FileBytes $entry.Long
+                    } catch {
+                        $entry.Result = $RsFail
+                        $entry.Note = '読めないため、戻していません: ' + (Get-ErrorText (Get-InnerException $_.Exception))
+                        $failCount++
+                        continue
+                    }
+                    # 予定を立てた後（確認を待っている間など）に変わったショートカットは、戻さない
+                    if ([BitConverter]::ToString($sha256.ComputeHash($bytes)) -ne $entry.Hash) {
+                        $entry.Result = $RsFail
+                        $entry.Note = '調べた後に変更されたため、戻していません'
+                        $failCount++
+                        continue
+                    }
+                    # 今のファイル（置き換えた後のファイル）を控える。控えられなければ戻さない
+                    $backupNumber++
+                    $backupRelative = Get-BackupRelative $backupNumber $entry.Path
+                    try {
+                        [void][IO.Directory]::CreateDirectory((ConvertTo-LongPath ($runDir + '\backup')))
+                        [IO.File]::WriteAllBytes((ConvertTo-LongPath ($runDir + '\' + $backupRelative)), $bytes)
+                    } catch {
+                        $entry.Result = $RsFail
+                        $entry.Note = '今のファイルを控えられないため、戻していません: ' + (Get-ErrorText (Get-InnerException $_.Exception))
+                        $failCount++
+                        continue
+                    }
+                    $entry.Backup = $backupRelative
+                    # 書き込みの途中で止まったときに、そのショートカットを「失敗」と記録できるようにしておく
+                    $currentItem = $entry
+                    try {
+                        # 中身だけを書き戻す（属性とアクセス権はそのまま）。読み直して、控えと同じ中身になったかを確かめる
+                        Write-FileBytes $entry.Long $entry.SourceBytes
+                        if (-not (Test-SameBytes (Read-FileBytes $entry.Long) $entry.SourceBytes)) { throw '戻した後に読み直した中身が、控えと一致しません' }
+                        $entry.Result = $RsDone
+                        $doneCount++
+                    } catch {
+                        $reason = if ($_.Exception -is [Management.Automation.RuntimeException] -and -not $_.Exception.InnerException) { $_.Exception.Message } else { Get-ErrorText (Get-InnerException $_.Exception) }
+                        # 戻す前の内容に書き直す。書く前に失敗して、ファイルが戻す前のままなら書き直さない
+                        $unchanged = $false
+                        try { $unchanged = Test-SameBytes (Read-FileBytes $entry.Long) $bytes } catch { }
+                        if ($unchanged) {
+                            $restored = '（ファイルは変わっていません）'
+                        } else {
+                            $restored = '（戻す前の内容に書き直しました）'
+                            try { Write-FileBytes $entry.Long $bytes } catch { $restored = '（戻す前の内容に書き直せませんでした。この結果のフォルダの backup に、戻す前のファイルがあります）' }
+                        }
+                        $entry.Result = $RsFail
+                        $entry.Note = $reason + $restored
+                        $failCount++
+                    }
+                    $currentItem = $null
+                }
+                Write-Progress -Activity $ToolTitle -Completed
+                $resultLine = if ($failCount -eq 0) { '結果: 戻しました  {0:N0} 件  失敗 0 件  所要 {1}' } else { '結果: 戻せなかったショートカットがあります  戻した {0:N0} 件  失敗 {2:N0} 件  所要 {1}（restored.csv を確認してください）' }
+                Write-Line ''
+                Write-Line (Format-Invariant $resultLine $doneCount (Format-Duration $restoreWatch.Elapsed) $failCount)
+            }
+        }
+
+        if ($runDir) { $lines.Add(('保存先: {0}' -f $runDir)) }
+        Save-RestoreResult
+        $finished = $true
+    } catch {
+        # 想定外のエラーは、Ctrl+C の「中断しました」と区別して知らせる
+        $unexpected = $true
+        throw
+    } finally {
+        Disable-CtrlCInput
+        Write-Progress -Activity $ToolTitle -Completed
+        try { if ([IO.File]::Exists($tempLink)) { [IO.File]::Delete($tempLink) } } catch { }
+        if (-not $finished -and $stopping) {
+            # 止めた理由は、Stop-WithError が表示している
+            if ($runDir -and -not $restoreStarted) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
+        } elseif (-not $finished) {
+            if ($restoreStarted) {
+                # 戻す途中で止まったときは、戻したショートカットと控えが残っているため、結果も残す
+                if ($currentItem) {
+                    $currentItem.Result = $RsFail
+                    $currentItem.Note = '書き込みの途中で止まりました。この結果のフォルダの backup に、戻す前のファイルがあります'
+                }
+                foreach ($entry in $restoreSorted) {
+                    if ($entry.Status -eq $RsPlan -and $entry.Result -eq '') { $entry.Result = $RsNo; $entry.Note = '中断したため、戻していません' }
+                }
+                $stopText = if ($unexpected) { 'エラーで止まりました' } else { '中断しました' }
+                $lines.Add(('{0}。それまでに戻したショートカットと、控えたファイルは残っています' -f $stopText))
+                Save-RestoreResult
+                Write-Host ('{0}。それまでに戻したショートカットと、控えたファイルは残っています: {1}' -f $stopText, $runDir) -ForegroundColor Yellow
+            } else {
+                if ($runDir) { try { [IO.Directory]::Delete((ConvertTo-LongPath $runDir), $true) } catch { } }
+                # 5.1 と 7 は、確認の入力を Ctrl+C でやめたときに改行しない。確認の行（「…[N] いいえ:」）に続けて表示しないようにする
+                if ($asking) { Write-Host '' }
+                if ($unexpected) { Write-Host 'エラーで止まりました。結果は保存していません。' -ForegroundColor Yellow }
+                else { Write-Host '中断しました。結果は保存していません。' -ForegroundColor Yellow }
+            }
+        }
+    }
+
+    if ($saveError) {
+        Write-Warning ('結果を保存できませんでした: {0}' -f $saveError)
+    } elseif ($runDir) {
+        Write-Host ('保存先: {0}' -f $runDir)
+    }
+    # 確認で N を選んだときは、戻せないショートカットがあっても 0
+    if (-not $answeredNo -and @($restoreSorted | Where-Object { $_.Result -eq $RsCannot -or $_.Result -eq $RsFail }).Count -gt 0) { exit 1 }
+    exit 0
+}
+
+#endregion
 
 try {
     #region 調べる
@@ -1222,7 +1977,7 @@ try {
             }
             foreach ($entry in $entries) {
                 $isDir = $entry -is $dirType
-                if (-not $isDir -and -not $entry.Name.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) { continue }
+                if (-not $isDir -and -not (Test-ShortcutName $entry.Name)) { continue }
                 # 前回の結果（控えたショートカット）を置き換えないよう、このツールの結果のフォルダは中を見ない
                 if ($isDir -and $OutputNameRule.IsMatch($entry.Name)) {
                     $outputDisplay = ConvertTo-DisplayPath $entry.FullName
@@ -1271,8 +2026,16 @@ try {
     if ($replacing) {
         foreach ($entry in $items) {
             Stop-IfCtrlC
-            # 書き込めないものは、置き換え先を確かめる前に分ける（つながらないサーバーを待たないため）
-            if (-not $entry.Short) {
+            $isUrl = $entry.Kind -eq 'url'
+            # Windows の部品で正しく読み書きできないショートカット（コメントか作業フォルダが長すぎるものなど）
+            if ($entry.Broken) {
+                $entry.Status = $StCannot
+                $entry.Note = $entry.Broken
+                continue
+            }
+            # 書き込めないものは、置き換え先を確かめる前に分ける（つながらないサーバーを待たないため）。
+            # .url はファイルを直接書き換えるので、260 文字以上のパスでも置き換えられる
+            if (-not $isUrl -and -not $entry.Short) {
                 $entry.Status = $StCannot
                 $entry.Note = 'パスが長すぎるため、置き換えられません（ショートカットを書き換える Windows の部品が、260 文字以上のパスを扱えないため）'
                 continue
@@ -1282,20 +2045,34 @@ try {
                 $entry.Note = '読み取り専用のファイルです'
                 continue
             }
-            # 置き換えると WScript.Shell が扱える長さを超える項目（書くと切られる、読むとずれる）
+            # 置き換えると Windows が扱える長さを超える項目（.lnk は書くと切られる、読むとずれる。.url は Windows が読めない）
+            $limits = if ($isUrl) { $UrlMaxLength } else { $MaxLength }
             $tooLong = @(foreach ($change in $entry.Changes) {
-                if (([string]$entry.New[$change.Key]).Length -gt $MaxLength[$change.Key]) { $FieldNames[$change.Key] }
+                if (([string]$entry.New[$change.Key]).Length -gt $limits[$change.Key]) { $FieldNames[$change.Key] }
             })
             if ($tooLong.Count -gt 0) {
                 $entry.Status = $StCannot
-                $entry.Note = '置き換えると{0}が長くなりすぎるため、置き換えられません（Windows の部品（WScript.Shell）が扱える長さを超えるため）' -f ($tooLong -join '・')
+                $entry.Note = if ($isUrl) { '置き換えると{0}が長くなりすぎるため、置き換えられません（Windows がインターネット ショートカットで扱える長さを超えるため）' -f ($tooLong -join '・') }
+                              else { '置き換えると{0}が長くなりすぎるため、置き換えられません（Windows の部品（WScript.Shell）が扱える長さを超えるため）' -f ($tooLong -join '・') }
                 continue
             }
             # WScript.Shell は、\\?\UNC\ の形のリンク先を受け付けない
-            if (([string]$entry.New['Target']).StartsWith('\\?\') -and -not [string]::Equals([string]$entry.New['Target'], $entry.Target, [StringComparison]::Ordinal)) {
+            if (-not $isUrl -and ([string]$entry.New['Target']).StartsWith('\\?\') -and -not [string]::Equals([string]$entry.New['Target'], $entry.Target, [StringComparison]::Ordinal)) {
                 $entry.Status = $StCannot
                 $entry.Note = 'リンク先が \\?\UNC\ の形のため、置き換えられません（Windows の部品（WScript.Shell）が受け付けないため）'
                 continue
+            }
+            # .url で、UTF-7 の行（[InternetShortcut.W]）がなく、ファイルの文字コードで書けない文字がある
+            if ($isUrl) {
+                $unwritable = @(foreach ($change in $entry.Changes) {
+                    $urlKey = if ($change.Key -eq 'Target') { 'URL' } else { 'IconFile' }
+                    if (-not (Test-UrlWritable $entry.Doc $urlKey ([string]$entry.New[$change.Key]))) { $FieldNames[$change.Key] }
+                })
+                if ($unwritable.Count -gt 0) {
+                    $entry.Status = $StCannot
+                    $entry.Note = '置き換えた後の{0}に、このファイルの文字コードで書けない文字があるため、置き換えられません' -f ($unwritable -join '・')
+                    continue
+                }
             }
             try {
                 $probe = New-Object IO.FileStream($entry.Long, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, ([IO.FileShare]'ReadWrite, Delete'))
@@ -1317,9 +2094,9 @@ try {
                 if ($state.State -eq 'NotFound' -and $status -eq $StPlan) { $status = $StNotFound; $note = '共有フォルダ {0} が見つかりません' -f $root }
                 if ($state.State -eq 'Denied') { $denied = $true }
             }
-            # リンク先が共有フォルダのパスなら、そのフォルダかファイルがあるか
-            $newTarget = [string]$entry.New['Target']
-            $targetChanged = -not [string]::Equals($newTarget, $entry.Target, [StringComparison]::Ordinal)
+            # リンク先が共有フォルダのパスなら、そのフォルダかファイルがあるか（.url は、file: のリンク先を共有フォルダのパスにしたもの）
+            $newTarget = if ($isUrl) { [string]$entry.NewUnc } else { [string]$entry.New['Target'] }
+            $targetChanged = -not [string]::Equals([string]$entry.New['Target'], $entry.Target, [StringComparison]::Ordinal)
             if ($status -eq $StPlan -and $targetChanged -and -not $denied -and (Get-ShareRoot $newTarget)) {
                 $uncTarget = $newTarget
                 if ($uncTarget.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { $uncTarget = '\\' + $uncTarget.Substring(8) }
@@ -1422,6 +2199,21 @@ try {
             Write-Table (' ' + (Format-Column '予定' $widthStatus $false) + '  ' + (Format-Column '置き換えた後のリンク先' $widthShow $false) + '  ショートカット') $rows
         }
     }
+    # Windows の部品で正しく読み書きできないショートカット（コメントか作業フォルダが長すぎるものなど）は、手で直してもらう。
+    # 調べるだけのときも知らせる（置き換えるときは、予定の後ろの ※ の行に並べる）
+    $brokenItems = @($sortedItems | Where-Object { $_.Broken })
+    $brokenCount = $brokenItems.Count
+    $brokenLine  = Format-Invariant '※ 置き換えられないショートカットが {0:N0} 件あります（コメントか作業フォルダが長すぎるものなど）。shortcuts.csv の備考を確認してください' $brokenCount
+    if ($brokenCount -gt 0 -and -not $replacing) {
+        Write-Line ''
+        if ($runDir) {
+            Write-Line $brokenLine
+        } else {
+            # 保存しないときは shortcuts.csv がないので、理由を画面に出す
+            Write-Line $brokenLine.Replace('shortcuts.csv の備考を確認してください', '理由は次のとおりです')
+            foreach ($entry in $brokenItems) { Write-Line ('   {0}（{1}）' -f $entry.Path, $entry.Broken) }
+        }
+    }
 
     #endregion
 
@@ -1458,6 +2250,7 @@ try {
         if (-not $isAdmin -and @($sortedItems | Where-Object { $_.Note -eq '書き込む権限がありません' }).Count -gt 0) {
             Write-Line '※ 管理者として実行すると、置き換えられるものがあります（パブリックのデスクトップなど）'
         }
+        if ($brokenCount -gt 0) { Write-Line $brokenLine }
         if ($toInsideFrom -and $plan.Count -gt 0) { Write-Line ('※ -To が -From の中にあります。もう一度実行すると、二重に置き換わります（{0}）' -f $toInsideFrom) }
 
         if ($plan.Count -eq 0) {
@@ -1532,28 +2325,46 @@ try {
                     # 書き込みの途中で止まったときに、そのショートカットを「失敗」と記録できるようにしておく
                     $currentItem = $entry
                     try {
-                        $link = Get-ShellLink $entry.Path
-                        foreach ($change in $entry.Changes) {
-                            switch ($change.Key) {
-                                'Target' { $link.Path = [string]$entry.New['Target'] }
-                                'Arguments' { $link.Arguments = [string]$entry.New['Arguments'] }
-                                'WorkDir' { $link.WorkingDirectory = [string]$entry.New['WorkDir'] }
-                                'IconPath' { $link.SetIconLocation([string]$entry.New['IconPath'], [int]$entry.IconIndex) }
-                                'Comment' { $link.Description = [string]$entry.New['Comment'] }
+                        if ($entry.Kind -eq 'url') {
+                            # .url は、リンク先とアイコンの場所の行を直接書き換える（ほかの行はそのまま）
+                            $doc = Read-UrlDocument $bytes
+                            if ($null -eq $doc) { throw 'インターネット ショートカットとして読めません' }
+                            $newValues = @{}
+                            foreach ($change in $entry.Changes) {
+                                if ($change.Key -eq 'Target') { $newValues['URL'] = [string]$entry.New['Target'] }
+                                elseif ($change.Key -eq 'IconPath') { $newValues['IconFile'] = [string]$entry.New['IconPath'] }
                             }
+                            Write-FileBytes $entry.Long (New-UrlBytes $doc $newValues)
+                            # 読み直して、リンク先とアイコンの場所が予定どおりかを確かめる
+                            $checkUrl = Read-UrlValues (Read-FileBytes $entry.Long)
+                            if ($checkUrl.Error) { throw '置き換えた後のショートカットを読めません（形式が正しくありません）' }
+                            $actual = @{ Target = $checkUrl.Target; Arguments = ''; WorkDir = ''; IconPath = $checkUrl.IconPath; Comment = '' }
+                            $actualIndex = $checkUrl.IconIndex
+                        } else {
+                            $link = Get-ShellLink $entry.Path
+                            foreach ($change in $entry.Changes) {
+                                switch ($change.Key) {
+                                    'Target' { $link.Path = [string]$entry.New['Target'] }
+                                    'Arguments' { $link.Arguments = [string]$entry.New['Arguments'] }
+                                    'WorkDir' { $link.WorkingDirectory = [string]$entry.New['WorkDir'] }
+                                    'IconPath' { $link.SetIconLocation([string]$entry.New['IconPath'], [int]$entry.IconIndex) }
+                                    'Comment' { $link.Description = [string]$entry.New['Comment'] }
+                                }
+                            }
+                            $link.Save()
+                            # 読み直して、5 つの項目が予定どおりかを確かめる。リンク先は WScript.Shell で、
+                            # ほかの項目はファイルから読む（WScript.Shell はコメントを訳した文に変えて返し、長い値では項目がずれるため）
+                            $checkStrings = Read-LinkStrings (Read-FileBytes $entry.Long)
+                            if ($null -eq $checkStrings) { throw '置き換えた後のショートカットを読めません（形式が正しくありません）' }
+                            $check = $shell.CreateShortcut($entry.Path)
+                            $actualTarget = if ($entry.TargetFromEnv) { $checkStrings.EnvTarget.TrimEnd('\') } else { [string]$check.TargetPath }
+                            $actual = @{ Target = $actualTarget; Arguments = $checkStrings.Arguments; WorkDir = $checkStrings.WorkDir; IconPath = $checkStrings.IconPath; Comment = $checkStrings.Comment }
+                            $actualIndex = $checkStrings.IconIndex
                         }
-                        $link.Save()
-                        # 読み直して、5 つの項目が予定どおりかを確かめる。リンク先は WScript.Shell で、
-                        # ほかの項目はファイルから読む（WScript.Shell はコメントを訳した文に変えて返し、長い値では項目がずれるため）
-                        $checkStrings = Read-LinkStrings (Read-FileBytes $entry.Long)
-                        if ($null -eq $checkStrings) { throw '置き換えた後のショートカットを読めません（形式が正しくありません）' }
-                        $check = $shell.CreateShortcut($entry.Path)
-                        $actualTarget = if ($entry.TargetFromEnv) { $checkStrings.EnvTarget.TrimEnd('\') } else { [string]$check.TargetPath }
-                        $actual = @{ Target = $actualTarget; Arguments = $checkStrings.Arguments; WorkDir = $checkStrings.WorkDir; IconPath = $checkStrings.IconPath; Comment = $checkStrings.Comment }
                         $wrong = @(foreach ($key in $FieldKeys) {
                             if (-not (Test-SameValue ([string]$entry.New[$key]) $actual[$key] $PathFields.ContainsKey($key))) { $FieldNames[$key] }
                         })
-                        if ($checkStrings.IconIndex -ne $entry.IconIndex -and $wrong -notcontains $FieldNames['IconPath']) { $wrong += $FieldNames['IconPath'] }
+                        if ($actualIndex -ne $entry.IconIndex -and $wrong -notcontains $FieldNames['IconPath']) { $wrong += $FieldNames['IconPath'] }
                         if ($wrong.Count -gt 0) { throw ('読み直した{0}が、置き換えた内容と一致しません' -f ($wrong -join '・')) }
                         # 備考は予定のまま残す（「権限がないため、置き換え先を確かめられませんでした」など）
                         $entry.Result = $StDone
@@ -1568,7 +2379,7 @@ try {
                             $restored = '（ファイルは変わっていません）'
                         } else {
                             $restored = '（元に戻しました）'
-                            try { Restore-Bytes $entry.Long $bytes } catch { $restored = '（元に戻せませんでした。backup のファイルから戻してください）' }
+                            try { Write-FileBytes $entry.Long $bytes } catch { $restored = '（元に戻せませんでした。backup のファイルから戻してください）' }
                         }
                         $entry.Result = $StFail
                         $entry.Note = $reason + $restored
