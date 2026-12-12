@@ -267,7 +267,10 @@ function Protect-ExcelText([string]$Text) {
         $number = 0.0
         $risky = [double]::TryParse($normalized.TrimEnd('%'), [Globalization.NumberStyles]::Float, $Invariant, [ref]$number)
     }
-    if (-not $risky) { return $Text }
+    # 255 文字を超える値は先頭に空白を足して守るので、もともと空白で始まる長い値にも足す
+    # （CSV の値から元の値に戻すとき（-Restore）に、足した空白と、もとからあった空白を取り違えないように）
+    $longSpaced = $Text.Length -gt 255 -and $Text.StartsWith(' ', [StringComparison]::Ordinal)
+    if (-not $risky -and -not $longSpaced) { return $Text }
     if ($Text.Length -le 255) { return '="' + $Text + '"' }
     return ' ' + $Text
 }
@@ -1052,7 +1055,9 @@ function Read-UrlDocument([byte[]]$Bytes) {
     return $doc
 }
 
-# .url の項目の値（URL・IconFile・IconIndex）。[InternetShortcut.W]（UTF-7）があればそれを、なければ [InternetShortcut] の値を使う
+# .url の項目の値（URL・IconFile・IconIndex）。Windows と同じく、[InternetShortcut.A] があって [InternetShortcut] の値と同じときだけ
+# [InternetShortcut.W]（UTF-7）の値を使い、それ以外は [InternetShortcut] の値を使う（メモ帳で最初の行だけを直したものは、Windows もその値を開く）。
+# [InternetShortcut] になければ、.W か .A の値
 function Get-UrlValue($Doc, [string]$Key) {
     $plain = $null
     $ansi  = $null
@@ -1064,17 +1069,24 @@ function Get-UrlValue($Doc, [string]$Key) {
         elseif ($kind -eq 'Ansi' -and $null -eq $ansi) { $ansi = $line.Value }
         elseif ($kind -eq 'Wide' -and $null -eq $wide) { $wide = ConvertFrom-Utf7 $line.Value }
     }
+    if ($null -ne $plain) {
+        if ($null -ne $wide -and $null -ne $ansi -and [string]::Equals($ansi, $plain, [StringComparison]::Ordinal)) { return $wide }
+        return $plain
+    }
     if ($null -ne $wide) { return $wide }
-    if ($null -ne $plain) { return $plain }
     if ($null -ne $ansi) { return $ansi }
     return ''
 }
 
-# .url に値を書けるか。[InternetShortcut.W] の行がなく、ファイルの文字コードで書けない文字があれば書けない
+# .url に値を書けるか。書き換えると、[InternetShortcut] と .A には同じ値（ファイルの文字コードで書けない文字は ? になる）、
+# .W には UTF-7 の値が入る。Windows が .W を使うのは .A があるときだけなので、.A と .W の両方の行がなく、
+# ファイルの文字コードで書けない文字があれば書けない
 function Test-UrlWritable($Doc, [string]$Key, [string]$Value) {
+    $kinds = @{}
     foreach ($line in $Doc.Lines) {
-        if ($line.Key -and [string]::Equals($line.Key, $Key, [StringComparison]::OrdinalIgnoreCase) -and $UrlSections[$line.Section] -eq 'Wide') { return $true }
+        if ($line.Key -and [string]::Equals($line.Key, $Key, [StringComparison]::OrdinalIgnoreCase) -and $UrlSections[$line.Section]) { $kinds[$UrlSections[$line.Section]] = $true }
     }
+    if ($kinds.ContainsKey('Wide') -and $kinds.ContainsKey('Ansi')) { return $true }
     return [string]::Equals($Doc.Encoding.GetString($Doc.Encoding.GetBytes($Value)), $Value, [StringComparison]::Ordinal)
 }
 
@@ -1644,7 +1656,10 @@ function Set-RestorePlan($Entry) {
     }
     $Entry.Long = ConvertTo-LongPath $Entry.Path
     # 控えは、結果のフォルダの backup の中のファイルだけを読む
-    if (-not $Entry.Source.StartsWith('backup\', [StringComparison]::OrdinalIgnoreCase) -or $Entry.Source.Contains('..') -or $Entry.Source.Contains('/')) {
+    # （名前に .. を含むショートカットもあるので、. だけの要素と空の要素を見る。: は代替データストリームを防ぐため）
+    $sourceParts = $Entry.Source.Split('\')
+    if (-not $Entry.Source.StartsWith('backup\', [StringComparison]::OrdinalIgnoreCase) -or $Entry.Source.Contains('/') -or $Entry.Source.Contains(':') -or
+        @($sourceParts | Where-Object { $_ -eq '' -or $_ -match '^\.+$' }).Count -gt 0) {
         Set-RestoreCannot $Entry '控えがない' ('控えの場所が正しくありません: ' + $Entry.Source)
         return
     }
@@ -1724,7 +1739,11 @@ function Save-RestoreResult {
     try {
         [IO.File]::WriteAllLines((ConvertTo-LongPath ($runDir + '\summary.txt')), [string[]]$lines, $Utf8Bom)
         $rows = New-Object 'System.Collections.Generic.List[object]'
-        foreach ($entry in $restoreSorted) { $rows.Add([object[]]@($entry.Path, $entry.Result, $entry.Note, $entry.SourceFull, $entry.Backup)) }
+        foreach ($entry in $restoreSorted) {
+            # 戻した控えは、戻した（戻そうとした）ものだけに書く
+            $used = if ($entry.Result -eq $RsDone -or $entry.Result -eq $RsFail) { $entry.SourceFull } else { '' }
+            $rows.Add([object[]]@($entry.Path, $entry.Result, $entry.Note, $used, $entry.Backup))
+        }
         Save-Csv (ConvertTo-LongPath ($runDir + '\restored.csv')) $RestoreColumns $rows
     } catch {
         $script:saveError = Get-ErrorText (Get-InnerException $_.Exception)
@@ -1977,7 +1996,8 @@ try {
             }
             foreach ($entry in $entries) {
                 $isDir = $entry -is $dirType
-                if (-not $isDir -and -not (Test-ShortcutName $entry.Name)) { continue }
+                # 何十万件も回るので、関数を呼ばずにここで判定する（5.1 は関数の呼び出しが遅い）
+                if (-not $isDir -and -not ($entry.Name.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase) -or $entry.Name.EndsWith('.url', [StringComparison]::OrdinalIgnoreCase))) { continue }
                 # 前回の結果（控えたショートカット）を置き換えないよう、このツールの結果のフォルダは中を見ない
                 if ($isDir -and $OutputNameRule.IsMatch($entry.Name)) {
                     $outputDisplay = ConvertTo-DisplayPath $entry.FullName
