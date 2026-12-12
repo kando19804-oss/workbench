@@ -6,6 +6,9 @@
     一時フォルダにダミーのショートカット（共有フォルダ・サーバーそのもの・引数やコメントにパスがあるもの、読み取り専用・隠し・
     書き込み禁止、名前に [ ] や日本語・空白を含むもの、壊れたもの、長すぎる項目のあるもの、260 文字を超えるパスのものなど）を作り、
     Update-ShortcutTarget の棚卸し・一覧・置き換えの結果を期待値と照合します。置き換えたショートカットは、ファイルの中身を読んで確かめます。
+    インターネット ショートカット（.url）は、Windows（WScript.Shell）が書く形と、手で書いた形（%XX・" で囲んだ値・最初の行だけを直したもの・
+    UTF-16 など）を作って確かめます。-Restore は、置き換えた結果を戻し、戻せないもの（置き換えた後に変えたもの・控えがないものなど）も確かめます。
+    1.0.2 で置き換えた結果を戻すテストは、git から 1.0.2 を取り出せるときだけ行います。
 
     共有フォルダには、この PC のループバックの管理共有（\\127.0.0.1\C$ を置き換える前、\\localhost\C$ を置き換えた後）を使います。
     外へは通信しません。管理共有を開けない環境では、置き換えのテストを飛ばします（SKIP）。
@@ -298,6 +301,58 @@ function Add-Deny([string]$Path, [string]$Rights) {
     $true
 }
 
+# -Restore の結果（restored.csv と summary.txt）
+function Read-Restored([string]$Dir) {
+    $rows = @()
+    $lines = @()
+    if ($Dir -and [IO.File]::Exists('\\?\' + (Join-Path $Dir 'restored.csv'))) { $rows = @([IO.File]::ReadAllLines('\\?\' + (Join-Path $Dir 'restored.csv'), $utf8NoBom) | ConvertFrom-Csv) }
+    if ($Dir -and [IO.File]::Exists('\\?\' + (Join-Path $Dir 'summary.txt'))) { $lines = @([IO.File]::ReadAllLines('\\?\' + (Join-Path $Dir 'summary.txt'))) }
+    [pscustomobject]@{ Rows = $rows; Lines = $lines; Text = ($lines -join "`n") }
+}
+
+# .url の中の、見出しごとの URL と IconFile の値（ツールとは別に書く）。.W の値は UTF-7 を戻す。
+# UTF-16（BOM 付き）のファイルも読む。Bom はファイルの先頭のバイト
+function Read-UrlFile([string]$File) {
+    $bytes = Get-Bytes $File
+    $text = if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2) } else { $cp932.GetString($bytes) }
+    $r = @{ Text = $text; Bom = $(if ($bytes.Length -ge 2) { '{0:X2}{1:X2}' -f $bytes[0], $bytes[1] } else { '' }) }
+    $section = ''
+    foreach ($line in ($text -split "`r?`n")) {
+        if ($line -match '^\[(.+)\]$') { $section = $Matches[1]; continue }
+        if ($line -match '^(URL|IconFile)=(.*)$') {
+            $value = $Matches[2]
+            if ($section -eq 'InternetShortcut.W') { $value = [Text.Encoding]::UTF7.GetString([Text.Encoding]::ASCII.GetBytes($value)) }
+            $r['{0}|{1}' -f $section, $Matches[1]] = $value
+        }
+    }
+    [pscustomobject]$r
+}
+
+# .url の場面のダミー。$OUrl は置き換える前のサーバー（file://127.0.0.1/C$/…）、$NUrl は置き換えた後
+function Build-Urls([string]$Dir) {
+    [void][IO.Directory]::CreateDirectory($Dir)
+    # Windows（WScript.Shell）が書く形。日本語を含むので、[InternetShortcut.A] と UTF-7 の [InternetShortcut.W] にも書かれる
+    $u = $wsh.CreateShortcut("$Dir\u-file.url"); $u.TargetPath = "$OUrl/data/営業/月報.xlsx"; $u.Save()
+    $u = $wsh.CreateShortcut("$Dir\u-http.url"); $u.TargetPath = 'http://127.0.0.1/portal/'; $u.Save()
+    # %XX の形の日本語
+    [IO.File]::WriteAllText("$Dir\u-pct.url", "[InternetShortcut]`r`nURL=$OUrl/data/%E5%96%B6%E6%A5%AD/%E6%9C%88%E5%A0%B1.xlsx`r`n", [Text.Encoding]::ASCII)
+    # リンク先は Web で、アイコンの場所だけが共有フォルダ。ほかの行が残るかも見る
+    [IO.File]::WriteAllText("$Dir\u-icon.url", "[InternetShortcut]`r`nURL=http://intra.example/`r`nIconFile=$O\data\dept\app.ico`r`nIconIndex=2`r`nHotKey=0`r`n[Custom]`r`nMemo=keep`r`n", $cp932)
+    # メモ帳で最初の行だけを直したもの（Windows は .A が最初の行と違うので、最初の行の localhost を開く）
+    [IO.File]::WriteAllText("$Dir\u-edited.url", "[InternetShortcut]`r`nURL=$NUrl/data/dept`r`n[InternetShortcut.A]`r`nURL=$OUrl/data/dept`r`n[InternetShortcut.W]`r`nURL=$OUrl/data/dept`r`n", $cp932)
+    # 最初の行が空（Windows は何も開かない）
+    [IO.File]::WriteAllText("$Dir\u-empty.url", "[InternetShortcut]`r`nURL=`r`n[InternetShortcut.A]`r`nURL=`r`n[InternetShortcut.W]`r`nURL=$OUrl/data/dept`r`n", $cp932)
+    # 値を " で囲んだもの（Windows は外して読む）
+    [IO.File]::WriteAllText("$Dir\u-quoted.url", "[InternetShortcut]`r`nURL=`"$OUrl/data/dept`"`r`n", $cp932)
+    # UTF-16（BOM 付き）
+    [IO.File]::WriteAllText("$Dir\u-utf16.url", "[InternetShortcut]`r`nURL=$OUrl/data/dept`r`n", [Text.Encoding]::Unicode)
+    # この PC のドライブ（共有フォルダではない）と、.url の形式でないもの
+    [IO.File]::WriteAllText("$Dir\u-local.url", "[InternetShortcut]`r`nURL=file:///C:/Windows/`r`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText("$Dir\u-notini.url", "just text`r`n", [Text.Encoding]::ASCII)
+    # 260 文字を超えるパスの .url（ファイルを直接書き換えるので、置き換えられる）
+    New-TestFile "$Dir\$longUrlRel" ([Text.Encoding]::ASCII.GetBytes("[InternetShortcut]`r`nURL=$OUrl/data/dept`r`n"))
+}
+
 # 主な場面のダミー。どれも置き換える前のサーバー（127.0.0.1）か、ほかのサーバーを指す
 function Build-Main([string]$Dir) {
     New-Link "$Dir\a-folder.lnk" "$O\data\dept" @{ WorkingDirectory = "$O\data" }
@@ -356,16 +411,21 @@ $denied    = New-Object 'System.Collections.Generic.List[string]'   # アクセ�
 $junctions = New-Object 'System.Collections.Generic.List[string]'   # 作ったジャンクション（終了時に先に外す）
 $wsh       = New-Object -ComObject WScript.Shell
 $longRel   = ('L' * 120) + '\' + ('M' * 120) + '\long.lnk'
+$longUrlRel = ('L' * 120) + '\' + ('M' * 120) + '\u-long.url'
+$cp932     = [Text.Encoding]::GetEncoding(932)
 $O = ConvertTo-AdminShare '127.0.0.1' $workRoot   # 置き換える前
 $N = ConvertTo-AdminShare 'localhost' $workRoot   # 置き換えた後
+$OUrl = 'file:' + $O.Replace('\', '/')            # .url の形（file://127.0.0.1/C$/…）
+$NUrl = 'file:' + $N.Replace('\', '/')
 $main  = Join-Path $workRoot 'main'
 
 try {
     Write-Section ('準備: ダミー環境を作成（{0}）' -f $workRoot)
     [void][IO.Directory]::CreateDirectory((Split-Path $tool))
     Copy-Item -LiteralPath $repoTool -Destination $tool
-    foreach ($dir in 'data\dept', 'data\denied', 'data2\x', 'lim\longer') { [void][IO.Directory]::CreateDirectory((Join-Path $workRoot $dir)) }
+    foreach ($dir in 'data\dept', 'data\denied', 'data2\x', 'lim\longer', 'data\営業') { [void][IO.Directory]::CreateDirectory((Join-Path $workRoot $dir)) }
     [IO.File]::WriteAllText((Join-Path $workRoot 'data\dept\report.xlsx'), 'x')
+    [IO.File]::WriteAllText((Join-Path $workRoot 'data\営業\月報.xlsx'), 'x')
     [IO.File]::WriteAllText((Join-Path $workRoot 'data\denied\f.txt'), 'x')
     $hasShare = [IO.Directory]::Exists("$O\data\dept") -and [IO.Directory]::Exists("$N\data\dept")
     if (-not $hasShare) { Write-Skip '管理共有' "$O と $N を開けないため、置き換えのテストを飛ばします" }
@@ -375,6 +435,7 @@ try {
 
     Write-Section '棚卸し（-From なし）'
     $run = Invoke-Tool 'inventory' @('-Path', $main)
+    $inventoryDir = $run.Dir   # 調べるだけの結果（-Restore に指定すると止まることを、後で確かめる）
     $x = Read-Result $run.Dir
     Assert-Equal '終了コード' $run.Code 0
     Assert-Equal '保存するファイル（changes.csv と backup は作らない）' (Get-ResultNames $run.Dir) 'shortcuts.csv,skipped.csv,summary.txt'
@@ -382,25 +443,31 @@ try {
     Assert-Equal 'shortcuts.csv の見出し' (Get-FirstLine $run.Dir 'shortcuts.csv') $shortcutHead
     Assert-Equal 'skipped.csv の見出し' (Get-FirstLine $run.Dir 'skipped.csv') '"理由","パス","詳細"'
     $order = @($x.Shortcuts | ForEach-Object { $_.'ショートカット'.Substring($main.Length + 1) })
-    $expectedOrder = 'a-folder.lnk', 'b-file.lnk', 'c-missing.lnk', 'd-explorer.lnk', 'g-readonly.lnk', 'h-hidden.lnk', 'j-server.lnk', 'k-indirect.lnk', 'l-pipe.lnk', $longRel, 'n-noshare.lnk', 'ShortcutTarget_memo\keep.lnk', 'sub\[a]\i-bracket.lnk', 't-denied.lnk', 'w-nowrite.lnk', '日本語 フォルダ\営業 共有.lnk', 'e-other.lnk', 'm-near.lnk'
+    # 1.1.0 から、コメントか作業フォルダが長すぎるもの（long-comment・long-wd）も、リンク先をファイルの中から読んで一覧に出す
+    $expectedOrder = 'a-folder.lnk', 'b-file.lnk', 'c-missing.lnk', 'd-explorer.lnk', 'g-readonly.lnk', 'h-hidden.lnk', 'j-server.lnk', 'k-indirect.lnk', 'l-pipe.lnk', $longRel, 'long-comment.lnk', 'long-wd.lnk', 'n-noshare.lnk', 'ShortcutTarget_memo\keep.lnk', 'sub\[a]\i-bracket.lnk', 't-denied.lnk', 'w-nowrite.lnk', '日本語 フォルダ\営業 共有.lnk', 'e-other.lnk', 'm-near.lnk'
     Assert-Equal '一覧の並び（サーバー・パスの順。文字の番号の順）' ($order -join ',') ($expectedOrder -join ',')
     Assert-Equal 'サーバー（IP アドレスは ="..." で囲む）' ('{0}|{1}|{2}' -f (Get-Row $x.Shortcuts $main 'a-folder.lnk' 'サーバー'), (Get-Row $x.Shortcuts $main 'e-other.lnk' 'サーバー'), (Get-Row $x.Shortcuts $main 'm-near.lnk' 'サーバー')) '="127.0.0.1"|127.0.0.10, 127.0.0.1x|="127.0.0.10"'
     Assert-Equal 'アイコンの場所とコメント（ファイルにある値のまま。@ で始まる値は Excel の数式にならないよう ="..." で囲む）' ('{0}|{1}|{2}' -f (Get-Row $x.Shortcuts $main 'b-file.lnk' 'アイコンの場所'), (Get-Row $x.Shortcuts $main 'b-file.lnk' 'コメント'), (Get-Row $x.Shortcuts $main 'k-indirect.lnk' 'コメント')) "$O\data\dept\app.ico,2|場所: $O\data|=`"@%SystemRoot%\system32\shell32.dll,-22579`""
     Assert-Equal '引数と作業フォルダ' ('{0}|{1}' -f (Get-Row $x.Shortcuts $main 'd-explorer.lnk' '引数'), (Get-Row $x.Shortcuts $main 'a-folder.lnk' '作業フォルダ')) "`"$O\data\dept`" /select|$O\data"
     Assert-Equal 'サーバーそのものを指すショートカット（リンク先はファイルから読む）' (Get-Row $x.Shortcuts $main 'j-server.lnk' 'リンク先') '\\127.0.0.1'
     Assert-Equal '最終更新日時の形' ((Get-Row $x.Shortcuts $main 'a-folder.lnk' '最終更新日時') -match '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}$') 'True'
-    Assert-Equal '棚卸しのときは結果・備考・控えが空' (@($x.Shortcuts | Where-Object { $_.'結果' -or $_.'備考' -or $_.'控え' }).Count) 0
+    Assert-Equal '棚卸しのときは結果・控えが空・備考は置き換えられないものだけ' ('{0}/{1}' -f @($x.Shortcuts | Where-Object { $_.'結果' -or $_.'控え' }).Count, (Join-Sorted ($x.Shortcuts | Where-Object { $_.'備考' } | ForEach-Object { Split-Path -Leaf $_.'ショートカット' }))) '0/long-comment.lnk,long-wd.lnk'
     $skipText = Join-Sorted ($x.Skipped | ForEach-Object { '{0}:{1}' -f $_.'理由', $_.'パス'.Substring($main.Length + 1) })
-    Assert-Equal 'skipped.csv' $skipText (Join-Sorted @('権限なし:noread', '除外指定:$RECYCLE.BIN', '除外指定:ShortcutTarget_PC01_20260101_000000', '読めないショートカット:big.lnk', '読めないショートカット:long-comment.lnk', '読めないショートカット:long-wd.lnk', '読めないショートカット:z-corrupt.lnk', '読めないショートカット:zero.lnk', 'リンク:jloop'))
+    Assert-Equal 'skipped.csv' $skipText (Join-Sorted @('権限なし:noread', '除外指定:$RECYCLE.BIN', '除外指定:ShortcutTarget_PC01_20260101_000000', '読めないショートカット:big.lnk', '読めないショートカット:z-corrupt.lnk', '読めないショートカット:zero.lnk', 'リンク:jloop'))
     $details = @{}
     foreach ($row in $x.Skipped) { $details[$row.'パス'.Substring($main.Length + 1)] = $row.'詳細' }
-    Assert-Equal '読めないショートカットの詳細' ('{0}|{1}|{2}|{3}|{4}' -f $details['z-corrupt.lnk'], $details['zero.lnk'], $details['big.lnk'], $details['long-comment.lnk'], $details['long-wd.lnk']) 'ショートカットの形式ではありません|ショートカットの形式ではありません|1 MB を超えるため、ショートカットとして読んでいません|コメントが 260 文字を超えるため、Windows の部品（WScript.Shell）で正しく読めません|作業フォルダが 260 文字を超えるため、Windows の部品（WScript.Shell）で正しく読めません'
+    Assert-Equal '読めないショートカットの詳細' ('{0}|{1}|{2}' -f $details['z-corrupt.lnk'], $details['zero.lnk'], $details['big.lnk']) 'ショートカットの形式ではありません|ショートカットの形式ではありません|1 MB を超えるため、ショートカットとして読んでいません'
+    # WScript.Shell は、コメントか作業フォルダが長すぎると、リンク先を空として返す。リンク先はファイルの中の場所の情報（LinkInfo）から読む
+    Assert-Equal '長い項目のショートカット: リンク先（ファイルの中から読む）' ('{0}|{1}' -f (Get-Row $x.Shortcuts $main 'long-comment.lnk' 'リンク先').ToUpperInvariant(), (Get-Row $x.Shortcuts $main 'long-wd.lnk' 'リンク先').ToUpperInvariant()) ("$O\data\dept|$O\data\dept".ToUpperInvariant())
+    Assert-Equal '長い項目のショートカット: 備考' ('{0}|{1}' -f (Get-Row $x.Shortcuts $main 'long-comment.lnk' '備考'), (Get-Row $x.Shortcuts $main 'long-wd.lnk' '備考')) 'コメントが 260 文字を超えるため、Windows の部品（WScript.Shell）で正しく読み書きできません。置き換えられないので、エクスプローラーのプロパティで直してください|作業フォルダが 260 文字を超えるため、Windows の部品（WScript.Shell）で正しく読み書きできません。置き換えられないので、エクスプローラーのプロパティで直してください'
+    Assert-Equal '長い項目のショートカット: コメントはファイルの値のまま（最後まで）' ((Get-Row $x.Shortcuts $main 'long-comment.lnk' 'コメント').EndsWith('TAIL!')) 'True'
     Assert-Equal '除外とリンクの詳細' ('{0}|{1}|{2}' -f $details['ShortcutTarget_PC01_20260101_000000'], $details['$RECYCLE.BIN'], $details['jloop']) 'このツールの結果のフォルダ|ごみ箱・システムの管理用のフォルダ|ジャンクション'
     $summary = $x.Lines -join "`n"
-    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.2)'
+    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.1.0)'
     Assert-Equal 'summary の対象と日時の行' ('{0}|{1}' -f (@($x.Lines) + '' + '')[1], [regex]::IsMatch((@($x.Lines) + '' + '' + '')[2], ('^\d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}   {0}（管理者: (はい|いいえ)）$' -f [regex]::Escape($env:COMPUTERNAME)))) "対象: $main|True"
-    Assert-Equal '件数の行' ([regex]::IsMatch($summary, '\nショートカット 19 件  共有フォルダを指すもの 18 件  所要 \d+\.\d秒\nスキップ 6 件（権限なし 1・読めないショートカット 5）  たどらなかったリンク 1 件  除外 2 件\n')) 'True'
-    Assert-Equal 'サーバーごとの件数（件数の多い順）' ([regex]::IsMatch($summary, '■ サーバーごとの件数\n サーバー\s+件数\n 127\.0\.0\.1\s+16\n 127\.0\.0\.10\s+2\n 127\.0\.0\.1x\s+1\n')) 'True'
+    Assert-Equal '件数の行' ([regex]::IsMatch($summary, '\nショートカット 21 件  共有フォルダを指すもの 20 件  所要 \d+\.\d秒\nスキップ 4 件（権限なし 1・読めないショートカット 3）  たどらなかったリンク 1 件  除外 2 件\n')) 'True'
+    Assert-Equal 'サーバーごとの件数（件数の多い順）' ([regex]::IsMatch($summary, '■ サーバーごとの件数\n サーバー\s+件数\n 127\.0\.0\.1\s+18\n 127\.0\.0\.10\s+2\n 127\.0\.0\.1x\s+1\n')) 'True'
+    Assert-Equal '置き換えられないショートカットの注意（調べるだけのときも出す）' ([regex]::IsMatch($summary, '\n\n※ 置き換えられないショートカットが 2 件あります（コメントか作業フォルダが長すぎるものなど）。shortcuts\.csv の備考を確認してください\n保存先: ')) 'True'
     Assert-Equal '一覧の見出しと、引数・作業フォルダで見つけたものの表示' ('{0}/{1}/{2}/{3}' -f [regex]::IsMatch($summary, '■ 共有フォルダを指すショートカット（サーバーの順）\n サーバー\s+共有フォルダのパス\s+ショートカット\n'), $summary.Contains("（引数）$O\data\dept"), $summary.Contains('（引数）\\127.0.0.10\x\y.txt'), $summary.Contains('（作業フォルダ）\\127.0.0.10\s')) 'True/True/True/True'
     Assert-Equal '\\.\pipe はサーバーとして扱わない' ('{0}/{1}' -f $summary.Contains('\\.\pipe'), [regex]::IsMatch($summary, '\n \.\s')) 'False/False'
     Assert-Equal 'summary の最後は保存先' (@($x.Lines) + '')[-2] ('保存先: {0}' -f $run.Dir)
@@ -408,14 +475,16 @@ try {
 
     Write-Section '一覧（-From だけ）'
     $run = Invoke-Plain @('-Path', $main, '-From', '127.0.0.1', '-NoSave')
-    Assert-Equal '終了コード・件数の行・見出し' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains('ショートカット 19 件  127.0.0.1 を指すもの 16 件  所要'), $run.Log.Contains('■ 127.0.0.1 を指すショートカット リンク先')) '0/True/True'
+    Assert-Equal '終了コード・件数の行・見出し' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains('ショートカット 21 件  127.0.0.1 を指すもの 18 件  所要'), $run.Log.Contains('■ 127.0.0.1 を指すショートカット リンク先')) '0/True/True'
+    # 保存しないときは shortcuts.csv がないので、置き換えられないものの理由を画面に出す
+    Assert-Equal '-NoSave のときは、置き換えられないものの理由を画面に出す' ('{0}/{1}/{2}' -f $run.Log.Contains('※ 置き換えられないショートカットが 2 件あります（コメントか作業フォルダが長すぎるものなど）。理由は次のとおりです'), $run.Log.Contains("$main\long-comment.lnk（コメントが 260 文字を超えるため"), $run.Log.Contains('shortcuts.csv の備考')) 'True/True/False'
     Assert-Equal '127.0.0.10・127.0.0.1x は 127.0.0.1 に当たらない' ('{0}/{1}' -f $run.Log.Contains('e-other.lnk'), $run.Log.Contains('m-near.lnk')) 'False/False'
     $run = Invoke-Plain @('-Path', $main, '-From', '\\127.0.0.1\', '-NoSave')
-    Assert-Equal '-From の \\ と末尾の \ は外して読む' ('{0}/{1}' -f $run.Code, $run.Log.Contains('127.0.0.1 を指すもの 16 件')) '0/True'
+    Assert-Equal '-From の \\ と末尾の \ は外して読む' ('{0}/{1}' -f $run.Code, $run.Log.Contains('127.0.0.1 を指すもの 18 件')) '0/True'
     $run = Invoke-Plain @('-Path', $main, '-From', '127.0.0.1, 127.0.0.10', '-NoSave')
-    Assert-Equal '-From をカンマで複数' ('{0}/{1}' -f $run.Code, $run.Log.Contains('127.0.0.1, 127.0.0.10 を指すもの 18 件')) '0/True'
+    Assert-Equal '-From をカンマで複数' ('{0}/{1}' -f $run.Code, $run.Log.Contains('127.0.0.1, 127.0.0.10 を指すもの 20 件')) '0/True'
     $run = Invoke-Plain @('-Path', $main, '-From', "\\127.0.0.1\C`$\$($workRoot.Substring(3))\data", '-NoSave')
-    Assert-Equal '-From に共有フォルダのパス（大文字と小文字は区別しない・サーバーそのものと \wbnoshare は当たらない）' ('{0}/{1}' -f $run.Code, [regex]::Match($run.Log, 'を指すもの \d+ 件').Value) '0/を指すもの 14 件'
+    Assert-Equal '-From に共有フォルダのパス（大文字と小文字は区別しない・サーバーそのものと \wbnoshare は当たらない）' ('{0}/{1}' -f $run.Code, [regex]::Match($run.Log, 'を指すもの \d+ 件').Value) '0/を指すもの 16 件'
     $run = Invoke-Plain @('-Path', (Join-Path $main 'a-folder.lnk'), '-From', '127.0.0.1', '-NoSave')
     Assert-Equal '-Path にショートカットのファイル' ('{0}/{1}' -f $run.Code, $run.Log.Contains('ショートカット 1 件  127.0.0.1 を指すもの 1 件')) '0/True'
     Assert-Equal '一覧では、ショートカットを変えない' (Get-ChangedNames $mainHashes (Get-LinkHashes $main)) ''
@@ -423,7 +492,7 @@ try {
     Write-Section '-Exclude・複数の -Path・環境変数'
     $run = Invoke-Tool 'exclude' @('-Path', $main, '-Exclude', 'SUB,日本語*,G-READONLY.LNK')
     $x = Read-Result $run.Dir
-    Assert-Equal '-Exclude（名前・* ・大文字と小文字は区別しない）' ('{0}/{1}' -f @($x.Shortcuts | Where-Object { $_.'ショートカット' -like '*i-bracket*' -or $_.'ショートカット' -like '*日本語*' -or $_.'ショートカット' -like '*g-readonly*' }).Count, $x.Shortcuts.Count) '0/15'
+    Assert-Equal '-Exclude（名前・* ・大文字と小文字は区別しない）' ('{0}/{1}' -f @($x.Shortcuts | Where-Object { $_.'ショートカット' -like '*i-bracket*' -or $_.'ショートカット' -like '*日本語*' -or $_.'ショートカット' -like '*g-readonly*' }).Count, $x.Shortcuts.Count) '0/17'
     Assert-Equal '除外の行と件数（結果のフォルダとごみ箱を含む）' ('{0}/{1}' -f $run.Log.Contains('除外: SUB, 日本語*, G-READONLY.LNK'), [regex]::Match($run.Log, '除外 \d+ 件').Value) 'True/除外 5 件'
     $comma = Join-Path $workRoot 'c,omma'
     New-Link "$comma\x.lnk" "$O\data\dept"
@@ -459,9 +528,9 @@ try {
         $run = Invoke-Tool 'answer-no' @('-Path', $main, '-From', '127.0.0.1', '-To', 'localhost') 'N'
         $x = Read-Result $run.Dir
         Assert-Equal 'N のときは終了コード 0・置き換えない・控えを作らない' ('{0}/{1}/{2}/{3}' -f $run.Code, $run.Log.Contains('置き換えませんでした'), (Get-ResultNames $run.Dir), (Get-ChangedNames $mainHashes (Get-LinkHashes $main))) '0/True/changes.csv,shortcuts.csv,skipped.csv,summary.txt/'
-        Assert-Equal 'N のときの結果の列' (Get-ResultList $x.Shortcuts) (Join-Sorted @('a-folder.lnk=置き換えなかった', 'b-file.lnk=置き換えなかった', 'c-missing.lnk=置き換え先が見つからない', 'd-explorer.lnk=置き換えなかった', 'g-readonly.lnk=置き換えられない', 'h-hidden.lnk=置き換えなかった', 'j-server.lnk=置き換えなかった', 'k-indirect.lnk=置き換えなかった', 'l-pipe.lnk=置き換えなかった', 'long.lnk=置き換えられない', 'n-noshare.lnk=置き換え先が見つからない', 'keep.lnk=置き換えなかった', 'i-bracket.lnk=置き換えなかった', 't-denied.lnk=置き換えなかった', 'w-nowrite.lnk=置き換えられない', '営業 共有.lnk=置き換えなかった'))
-        # a-folder と、その写しの long.lnk は 2 項目、b-file は 3 項目、ほかの 13 件は 1 項目
-        Assert-Equal 'changes.csv の見出しと行の数（項目ごとに 1 行）' ('{0}/{1}' -f (Get-FirstLine $run.Dir 'changes.csv'), $x.Changes.Count) "$changeHead/20"
+        Assert-Equal 'N のときの結果の列' (Get-ResultList $x.Shortcuts) (Join-Sorted @('a-folder.lnk=置き換えなかった', 'b-file.lnk=置き換えなかった', 'c-missing.lnk=置き換え先が見つからない', 'd-explorer.lnk=置き換えなかった', 'g-readonly.lnk=置き換えられない', 'h-hidden.lnk=置き換えなかった', 'j-server.lnk=置き換えなかった', 'k-indirect.lnk=置き換えなかった', 'l-pipe.lnk=置き換えなかった', 'long.lnk=置き換えられない', 'long-comment.lnk=置き換えられない', 'long-wd.lnk=置き換えられない', 'n-noshare.lnk=置き換え先が見つからない', 'keep.lnk=置き換えなかった', 'i-bracket.lnk=置き換えなかった', 't-denied.lnk=置き換えなかった', 'w-nowrite.lnk=置き換えられない', '営業 共有.lnk=置き換えなかった'))
+        # a-folder と、その写しの long.lnk は 2 項目、b-file は 3 項目、ほかの 15 件（長い項目の 2 件を含む）は 1 項目
+        Assert-Equal 'changes.csv の見出しと行の数（項目ごとに 1 行）' ('{0}/{1}' -f (Get-FirstLine $run.Dir 'changes.csv'), $x.Changes.Count) "$changeHead/22"
 
         Write-Section '置き換え: -Force'
         $repl = Join-Path $workRoot 'repl'
@@ -472,7 +541,7 @@ try {
         $after = Get-LinkHashes $repl
         $replaced = 'a-folder.lnk', 'b-file.lnk', 'd-explorer.lnk', 'h-hidden.lnk', 'j-server.lnk', 'k-indirect.lnk', 'l-pipe.lnk', 'ShortcutTarget_memo\keep.lnk', 'sub\[a]\i-bracket.lnk', 't-denied.lnk', '日本語 フォルダ\営業 共有.lnk'
         Assert-Equal '置き換えられないものがあれば終了コード 1' $run.Code 1
-        Assert-Equal '結果の列' (Get-ResultList $x.Shortcuts) (Join-Sorted @('a-folder.lnk=置き換えた', 'b-file.lnk=置き換えた', 'c-missing.lnk=置き換え先が見つからない', 'd-explorer.lnk=置き換えた', 'g-readonly.lnk=置き換えられない', 'h-hidden.lnk=置き換えた', 'j-server.lnk=置き換えた', 'k-indirect.lnk=置き換えた', 'l-pipe.lnk=置き換えた', 'long.lnk=置き換えられない', 'n-noshare.lnk=置き換え先が見つからない', 'keep.lnk=置き換えた', 'i-bracket.lnk=置き換えた', 't-denied.lnk=置き換えた', 'w-nowrite.lnk=置き換えられない', '営業 共有.lnk=置き換えた'))
+        Assert-Equal '結果の列' (Get-ResultList $x.Shortcuts) (Join-Sorted @('a-folder.lnk=置き換えた', 'b-file.lnk=置き換えた', 'c-missing.lnk=置き換え先が見つからない', 'd-explorer.lnk=置き換えた', 'g-readonly.lnk=置き換えられない', 'h-hidden.lnk=置き換えた', 'j-server.lnk=置き換えた', 'k-indirect.lnk=置き換えた', 'l-pipe.lnk=置き換えた', 'long.lnk=置き換えられない', 'long-comment.lnk=置き換えられない', 'long-wd.lnk=置き換えられない', 'n-noshare.lnk=置き換え先が見つからない', 'keep.lnk=置き換えた', 'i-bracket.lnk=置き換えた', 't-denied.lnk=置き換えた', 'w-nowrite.lnk=置き換えられない', '営業 共有.lnk=置き換えた'))
         Assert-Equal '置き換えたものだけ、ファイルが変わった' (Get-ChangedNames $before $after) (Join-Sorted $replaced)
         Assert-Equal '備考（置き換えられない・見つからない）' ('{0}|{1}|{2}' -f (Get-Row $x.Shortcuts $repl 'g-readonly.lnk' '備考'), (Get-Row $x.Shortcuts $repl 'w-nowrite.lnk' '備考'), (Get-Row $x.Shortcuts $repl $longRel '備考')) '読み取り専用のファイルです|書き込む権限がありません|パスが長すぎるため、置き換えられません（ショートカットを書き換える Windows の部品が、260 文字以上のパスを扱えないため）'
         Assert-Equal '備考（置き換え先）' ('{0}|{1}' -f (Get-Row $x.Shortcuts $repl 'c-missing.lnk' '備考'), (Get-Row $x.Shortcuts $repl 'n-noshare.lnk' '備考')) ("$N\data\missing が見つかりません|共有フォルダ \\localhost\wbnoshare が見つかりません" -replace 'C\$', 'c$')
@@ -493,29 +562,65 @@ try {
         Assert-Equal '隠し属性は残る・読み取り専用は変えない' ('{0}|{1}' -f (Read-Link "$repl\h-hidden.lnk").Attr, (Read-Link "$repl\g-readonly.lnk").Attr) 'Hidden, Archive|ReadOnly'
         Assert-Equal 'changes.csv（b-file の 3 項目）' (Join-Sorted ($x.Changes | Where-Object { $_.'ショートカット' -like '*b-file.lnk' } | ForEach-Object { '{0}:{1}>{2}:{3}' -f $_.'項目', $_.'置き換える前'.Replace($O, 'O').Replace($O.Replace('C$', 'c$'), 'O'), $_.'置き換えた後'.Replace($N, 'N').Replace($N.Replace('C$', 'c$'), 'N'), $_.'結果' })) 'アイコンの場所:O\data\dept\app.ico,2>N\data\dept\app.ico,2:置き換えた,コメント:場所: O\data>場所: N\data:置き換えた,リンク先:O\data\dept\report.xlsx>N\data\dept\report.xlsx:置き換えた'
         $summary = $x.Lines -join "`n"
-        Assert-Equal '予定の件数の行' ([regex]::IsMatch($summary, '\n置き換えるショートカット 11 件\n置き換えないショートカット 5 件（置き換え先が見つからない 2 件・置き換えられない 3 件）\n※ 共有名が変わったときは、-From と -To を \\\\サーバー\\共有 の形で指定してください\n')) 'True'
+        Assert-Equal '予定の件数の行' ([regex]::IsMatch($summary, '\n置き換えるショートカット 11 件\n置き換えないショートカット 7 件（置き換え先が見つからない 2 件・置き換えられない 5 件）\n※ 共有名が変わったときは、-From と -To を \\\\サーバー\\共有 の形で指定してください\n')) 'True'
+        Assert-Equal '置き換えられないショートカットの注意（予定の後ろの ※ の行）' ([regex]::IsMatch($summary, '\n※ 置き換えられないショートカットが 2 件あります（コメントか作業フォルダが長すぎるものなど）。shortcuts\.csv の備考を確認してください\n元のファイルは、保存先の backup フォルダに控えます\n')) 'True'
         Assert-Equal '管理者の案内（管理者でないときだけ）' $summary.Contains('※ 管理者として実行すると、置き換えられるものがあります（パブリックのデスクトップなど）') (-not $isAdmin)
         Assert-Equal '結果の行' ([regex]::IsMatch($summary, '\n結果: 置き換えました  11 件  失敗 0 件  所要 \d+\.\d秒\n保存先: ')) 'True'
         Assert-Equal '置き換えの行' $summary.Contains("`n置き換え: \\127.0.0.1 → \\localhost`n") 'True'
         Assert-Equal '予定の表（置き換えた後のリンク先・項目の名前）' ('{0}/{1}' -f [regex]::IsMatch($summary, '■ 置き換えの予定\n 予定\s+置き換えた後のリンク先\s+ショートカット\n 置き換える\s+'), $summary.Contains("（引数）$N\data\dept")) 'True/True'
 
-        Write-Section '元に戻す（README の方法）'
-        $restore = "Set-Location -LiteralPath '{0}'; Import-Csv .\shortcuts.csv | Where-Object {{ `$_.結果 -eq '置き換えた' }} | ForEach-Object {{ Copy-Item -LiteralPath `$_.控え -Destination `$_.ショートカット -Force }}" -f $run.Dir.Replace("'", "''")
-        $null = & $Exe -NoProfile -ExecutionPolicy Bypass -Command $restore 2>&1
+        Write-Section '元に戻す（-Restore）'
+        $forceDir = $run.Dir
+        # 置き換えた後に手で直したもの（戻さない）
+        $edited = $wsh.CreateShortcut("$repl\d-explorer.lnk")
+        $edited.Arguments = '"\\localhost\x" /select'
+        $edited.Save()
+        $afterEdit = Get-LinkHashes $repl
+        $run = Invoke-Tool 'restore' @('-Restore', $forceDir) 'Y'
+        $rx = Read-Restored $run.Dir
         $restoredHashes = Get-LinkHashes $repl
-        # 書き換えた直後の隠しショートカットは、ウイルス対策ソフトなどが開いていて戻せないことがある（README に書いたとおり）
-        Assert-Equal '置き換えたものが、置き換える前と同じ中身に戻る（隠しショートカットを除く）' (Get-ChangedNames $before $restoredHashes @($replaced | Where-Object { $_ -ne 'h-hidden.lnk' })) ''
-        if ($before['h-hidden.lnk'] -eq $restoredHashes['h-hidden.lnk']) {
-            Assert-Equal '戻すと隠し属性は外れる（README に書いたとおり）' (Read-Link "$repl\h-hidden.lnk").Attr 'Archive'
+        Assert-Equal '-Restore: 保存するファイルと BOM・restored.csv の見出し' ('{0}/{1}/{2}' -f (Get-ResultNames $run.Dir), (Get-BomFlags $run.Dir), (Get-FirstLine $run.Dir 'restored.csv')) 'backup,restored.csv,summary.txt/restored.csv=True,summary.txt=True/"ショートカット","結果","備考","戻した控え","控え"'
+        # 書き換えた直後の隠しショートカットは、ウイルス対策ソフトなどが開いていて書き戻せない（失敗になる）ことがある
+        $hiddenRow = @($rx.Rows | Where-Object { $_.'ショートカット' -eq "$repl\h-hidden.lnk" })
+        $hiddenDone = $hiddenRow.Count -eq 1 -and $hiddenRow[0].'結果' -eq '戻した'
+        $expectRestore = @(foreach ($rel in $replaced) {
+            $name = Split-Path -Leaf $rel
+            if ($rel -eq 'd-explorer.lnk') { "$name=戻せない" } elseif ($rel -eq 'h-hidden.lnk' -and -not $hiddenDone) { "$name=失敗" } else { "$name=戻した" }
+        })
+        Assert-Equal '-Restore: 結果の列（置き換えた後に手で直したものは戻さない）' (Get-ResultList $rx.Rows) (Join-Sorted $expectRestore)
+        Assert-Equal '-Restore: 戻せないものがあれば終了コード 1' $run.Code 1
+        Assert-Equal '-Restore: 戻したものは、置き換える前と同じ中身' (Get-ChangedNames $before $restoredHashes @($replaced | Where-Object { $_ -ne 'd-explorer.lnk' -and ($_ -ne 'h-hidden.lnk' -or $hiddenDone) })) ''
+        Assert-Equal '-Restore: 手で直したものは変えない' ($restoredHashes['d-explorer.lnk'] -eq $afterEdit['d-explorer.lnk']) 'True'
+        Assert-Equal '-Restore: 戻せない理由' (@($rx.Rows | Where-Object { $_.'結果' -eq '戻せない' } | ForEach-Object { $_.'備考' }) -join '|') '置き換えた後に変わったため、戻しません（引数）'
+        if ($hiddenDone) {
+            Assert-Equal '-Restore: 隠し属性は残る（中身だけを書き戻す）' (Read-Link "$repl\h-hidden.lnk").Attr 'Hidden, Archive'
         } else {
-            Write-Skip '隠しショートカットを戻す' 'ほかのプロセス（ウイルス対策ソフトなど）が開いていて、戻せなかったため'
+            Write-Skip '-Restore: 隠し属性' ('ほかのプロセス（ウイルス対策ソフトなど）が開いていて、書き戻せなかったため（{0}）' -f (@($hiddenRow | ForEach-Object { $_.'備考' }) -join ''))
         }
+        # 戻した控えは、戻した（戻そうとした）ものだけ。控えは、戻す前のファイル（置き換えた後のファイル）
+        $usedOk = @($rx.Rows | Where-Object {
+            $rel = $_.'ショートカット'.Substring($repl.Length + 1)
+            $expectUsed = ($_.'結果' -eq '戻した' -or $_.'結果' -eq '失敗')
+            ([bool]$_.'戻した控え' -ne $expectUsed) -or ($expectUsed -and -not $_.'戻した控え'.StartsWith("$forceDir\backup\"))
+        }).Count
+        Assert-Equal '-Restore: 戻した控えは、戻した・失敗した行だけ（1.1.0 のレビューの指摘）' $usedOk 0
+        $backupBad = @($rx.Rows | Where-Object { $_.'結果' -eq '戻した' } | Where-Object { (Get-Hash (Join-Path $run.Dir $_.'控え')) -ne $afterEdit[$_.'ショートカット'.Substring($repl.Length + 1)] }).Count
+        Assert-Equal '-Restore: 戻す前のファイルを控える' $backupBad 0
+        $doneCount = @($rx.Rows | Where-Object { $_.'結果' -eq '戻した' }).Count
+        Assert-Equal '-Restore: 画面の行' ('{0}/{1}/{2}/{3}/{4}' -f $rx.Text.Contains("`n元に戻す: $forceDir`n"), [regex]::IsMatch($rx.Text, '\n置き換えたショートカット 11 件  所要 \d+\.\d秒\n'), $rx.Text.Contains("`n戻すショートカット 10 件`n戻せないショートカット 1 件（置き換えた後に変わった 1 件）`n今のファイルは、保存先の backup フォルダに控えます`n"), [regex]::IsMatch($rx.Text, '■ 元に戻す予定\n 予定\s+ショートカット\n 戻す\s+'), $rx.Text.Contains('戻せない（置き換えた後に変わった）')) 'True/True/True/True/True'
+        if ($hiddenDone) { Assert-Equal '-Restore: 結果の行' ([regex]::IsMatch($rx.Text, '\n結果: 戻しました  10 件  失敗 0 件  所要 \d+\.\d秒\n保存先: ')) 'True' }
+        # 同じフォルダでもう一度：戻したものは「すでに戻っている」（戻せないものには数えない）
+        $run = Invoke-Tool 'restore-again' @('-Restore', $forceDir, '-Force')
+        $rx2 = Read-Restored $run.Dir
+        $alreadyCount = @($rx2.Rows | Where-Object { $_.'結果' -eq 'すでに戻っている' }).Count
+        Assert-Equal '-Restore を 2 回: すでに戻っている・戻せないものは残る（終了コード 1）' ('{0}/{1}/{2}' -f $run.Code, $alreadyCount, $rx2.Text.Contains(('すでに戻っているショートカット {0} 件' -f $doneCount))) ('1/{0}/True' -f $doneCount)
+        Assert-Equal '-Restore を 2 回: すでに戻っているものは書き換えない' (Get-ChangedNames $restoredHashes (Get-LinkHashes $repl) @($replaced | Where-Object { $_ -ne 'h-hidden.lnk' })) ''
 
         Write-Section '置き換え: 置き換え先につながらない（127.0.0.2）'
         $run = Invoke-Tool 'unreachable' @('-Path', $main, '-From', '127.0.0.1', '-To', '127.0.0.2', '-Force')
         $x = Read-Result $run.Dir
         $unreach = @($x.Shortcuts | Where-Object { $_.'結果' -eq '置き換え先に接続できない' }).Count
-        Assert-Equal '終了コード 1・接続できない 13 件・置き換えられない 3 件' ('{0}/{1}/{2}' -f $run.Code, $unreach, @($x.Shortcuts | Where-Object { $_.'結果' -eq '置き換えられない' }).Count) '1/13/3'
+        Assert-Equal '終了コード 1・接続できない 13 件・置き換えられない 5 件' ('{0}/{1}/{2}' -f $run.Code, $unreach, @($x.Shortcuts | Where-Object { $_.'結果' -eq '置き換えられない' }).Count) '1/13/5'
         Assert-Equal '接続できない注意は、サーバーごとに 1 行' ('{0}/{1}' -f @($x.Lines | Where-Object { $_ -like '※ * に接続できません（*' }).Count, @($x.Lines | Where-Object { $_ -like '※ \\127.0.0.2\c$ に接続できません（*）。新しいサーバーが動いているか、サーバーの名前や IP アドレスが正しいかを確かめてください' }).Count) '1/1'
         Assert-Equal 'サーバーそのものの備考' ((Get-Row $x.Shortcuts $main 'j-server.lnk' '備考') -like '\\127.0.0.2 に接続できません（*）') 'True'
         Assert-Equal 'つながらないときは、ショートカットを変えない・控えを作らない' ('{0}/{1}' -f (Get-ChangedNames $mainHashes (Get-LinkHashes $main)), (Get-ResultNames $run.Dir)) '/changes.csv,shortcuts.csv,skipped.csv,summary.txt'
@@ -593,6 +698,160 @@ try {
         $x = Read-Result $run.Dir
         Assert-Equal 'エクスプローラーで作ったショートカット: 置き換えて、控えにも古いサーバーが残らない' ('{0}/{1}/{2}/{3}' -f $run.Code, (Get-Row $x.Shortcuts $exp 'made-by-explorer.lnk' '結果'), (Get-TextCount "$exp\made-by-explorer.lnk" '127.0.0.1'), (Read-Link "$exp\made-by-explorer.lnk").Wsh.ToUpperInvariant()) '0/置き換えた/0/\\LOCALHOST\C$\WINDOWS'
 
+        Write-Section 'インターネット ショートカット（.url）: 調べる'
+        $urls = Join-Path $workRoot 'urls'
+        Build-Urls $urls
+        $urlInventoryBefore = @{}
+        foreach ($file in [IO.Directory]::GetFiles('\\?\' + $urls, '*.url', [IO.SearchOption]::AllDirectories)) { $urlInventoryBefore[$file.Substring(4)] = Get-Hash $file.Substring(4) }
+        $run = Invoke-Tool 'url-inventory' @('-Path', $urls)
+        $x = Read-Result $run.Dir
+        $summary = $x.Lines -join "`n"
+        # http の .url・最初の行が空のもの（2 回目のレビューの指摘）・この PC のドライブは出さない。形式でないものは skipped.csv に残す
+        Assert-Equal '.url: 終了コード・件数の行・一覧に出るもの' ('{0}/{1}/{2}' -f $run.Code, [regex]::IsMatch($summary, '\nショートカット 10 件  共有フォルダを指すもの 7 件  所要'), (Join-Sorted ($x.Shortcuts | ForEach-Object { Split-Path -Leaf $_.'ショートカット' }))) '0/True/u-edited.url,u-file.url,u-icon.url,u-long.url,u-pct.url,u-quoted.url,u-utf16.url'
+        Assert-Equal '.url: 形式でないもの' ('{0}|{1}' -f (@($x.Skipped | Where-Object { $_.'パス' -like '*u-notini.url' } | ForEach-Object { $_.'理由' }) -join ','), (@($x.Skipped | Where-Object { $_.'パス' -like '*u-notini.url' } | ForEach-Object { $_.'詳細' }) -join ',')) '読めないショートカット|インターネット ショートカット（.url）の形式ではありません（[InternetShortcut] の見出しがありません）'
+        Assert-Equal '.url: リンク先は書かれたとおり（Windows が書いた形・%XX の形・" を外す）' ('{0}|{1}|{2}' -f (Get-Row $x.Shortcuts $urls 'u-file.url' 'リンク先'), (Get-Row $x.Shortcuts $urls 'u-pct.url' 'リンク先'), (Get-Row $x.Shortcuts $urls 'u-quoted.url' 'リンク先')) "$OUrl/data/営業/月報.xlsx|$OUrl/data/%E5%96%B6%E6%A5%AD/%E6%9C%88%E5%A0%B1.xlsx|$OUrl/data/dept"
+        Assert-Equal '.url: アイコンの場所だけが共有フォルダのもの・引数などは空欄' ('{0}|{1}|{2}' -f (Get-Row $x.Shortcuts $urls 'u-icon.url' 'リンク先'), (Get-Row $x.Shortcuts $urls 'u-icon.url' 'アイコンの場所'), (@($x.Shortcuts | Where-Object { $_.'引数' -or $_.'作業フォルダ' -or $_.'コメント' }).Count)) "http://intra.example/|$O\data\dept\app.ico,2|0"
+        # 1.1.0 のレビューの指摘: メモ帳で最初の行だけを直したもの。Windows は .A が最初の行と違うので最初の行（localhost）を開く
+        Assert-Equal '.url: 最初の行だけを直したものは、Windows と同じ値を読む' ('{0}|{1}' -f (Get-Row $x.Shortcuts $urls 'u-edited.url' 'サーバー'), (Get-Row $x.Shortcuts $urls 'u-edited.url' 'リンク先')) "localhost|$NUrl/data/dept"
+        Assert-Equal '.url: 画面（file: のリンク先・アイコンの場所）' ('{0}/{1}' -f $summary.Contains("$OUrl/data/dept"), $summary.Contains("（アイコンの場所）$O\data\dept\app.ico")) 'True/True'
+        Assert-Equal '.url: 調べるだけでは変えない' (@($urlInventoryBefore.Keys | Where-Object { (Get-Hash $_) -ne $urlInventoryBefore[$_] }).Count) 0
+
+        Write-Section 'インターネット ショートカット（.url）: 置き換えて、元に戻す'
+        $urlsR = Join-Path $workRoot 'urls-r'
+        Build-Urls $urlsR
+        $urlFiles = @([IO.Directory]::GetFiles('\\?\' + $urlsR, '*.url', [IO.SearchOption]::AllDirectories) | ForEach-Object { $_.Substring(4) })
+        $urlBefore = @{}
+        foreach ($file in $urlFiles) { $urlBefore[$file] = Get-Hash $file }
+        $run = Invoke-Tool 'url-replace' @('-Path', $urlsR, '-From', '127.0.0.1', '-To', 'localhost', '-Force')
+        $x = Read-Result $run.Dir
+        Assert-Equal '.url: 置き換えの結果（最初の行が localhost のものは当たらない）' ('{0}/{1}' -f $run.Code, (Get-ResultList $x.Shortcuts)) '0/u-file.url=置き換えた,u-icon.url=置き換えた,u-long.url=置き換えた,u-pct.url=置き換えた,u-quoted.url=置き換えた,u-utf16.url=置き換えた'
+        $uf = Read-UrlFile "$urlsR\u-file.url"
+        Assert-Equal '.url: 3 つの形の行（Shift_JIS・.A・UTF-7 の .W）をそろえて置き換える' ('{0}|{1}|{2}' -f $uf.'InternetShortcut|URL', $uf.'InternetShortcut.A|URL', $uf.'InternetShortcut.W|URL') ("$NUrl/data/営業/月報.xlsx|$NUrl/data/営業/月報.xlsx|$NUrl/data/営業/月報.xlsx")
+        Assert-Equal '.url: Windows も新しいリンク先を読む' ([string]$wsh.CreateShortcut("$urlsR\u-file.url").TargetPath) "$NUrl/data/営業/月報.xlsx"
+        Assert-Equal '.url: %XX の形は、サーバーの部分だけを置き換えて後ろは元のまま' ((Read-UrlFile "$urlsR\u-pct.url").'InternetShortcut|URL') "$NUrl/data/%E5%96%B6%E6%A5%AD/%E6%9C%88%E5%A0%B1.xlsx"
+        Assert-Equal '.url: アイコンの場所を置き換え、ほかの行はそのまま' (Read-UrlFile "$urlsR\u-icon.url").Text "[InternetShortcut]`r`nURL=http://intra.example/`r`nIconFile=$N\data\dept\app.ico`r`nIconIndex=2`r`nHotKey=0`r`n[Custom]`r`nMemo=keep`r`n"
+        Assert-Equal '.url: " で囲んだもの・UTF-16 のもの・260 文字を超えるパスのもの' ('{0}|{1}:{2}|{3}' -f (Read-UrlFile "$urlsR\u-quoted.url").'InternetShortcut|URL', (Read-UrlFile "$urlsR\u-utf16.url").Bom, (Read-UrlFile "$urlsR\u-utf16.url").'InternetShortcut|URL', (Read-UrlFile "$urlsR\$longUrlRel").'InternetShortcut|URL') ("$NUrl/data/dept|FFFE:$NUrl/data/dept|$NUrl/data/dept")
+        $urlChanged = Join-Sorted ($urlFiles | Where-Object { (Get-Hash $_) -ne $urlBefore[$_] } | ForEach-Object { Split-Path -Leaf $_ })
+        Assert-Equal '.url: 置き換えたものだけが変わり、古いサーバーの文字が残らない' ('{0}/{1}' -f $urlChanged, @($urlFiles | Where-Object { (Split-Path -Leaf $_) -in 'u-file.url', 'u-pct.url', 'u-icon.url', 'u-quoted.url', 'u-utf16.url', 'u-long.url' -and (Get-TextCount $_ '127.0.0.1') -gt 0 }).Count) 'u-file.url,u-icon.url,u-long.url,u-pct.url,u-quoted.url,u-utf16.url/0'
+        Assert-Equal '.url: changes.csv（リンク先は URL の形）' (@($x.Changes | Where-Object { $_.'ショートカット' -like '*u-file.url' } | ForEach-Object { '{0}:{1}>{2}' -f $_.'項目', $_.'置き換える前', $_.'置き換えた後' }) -join ',') "リンク先:$OUrl/data/営業/月報.xlsx>$NUrl/data/営業/月報.xlsx"
+        $run = Invoke-Tool 'url-restore' @('-Restore', $run.Dir, '-Force')
+        $rx = Read-Restored $run.Dir
+        Assert-Equal '.url: -Restore で元の中身に戻る' ('{0}/{1}/{2}' -f $run.Code, (Join-Sorted ($rx.Rows | ForEach-Object { $_.'結果' } | Select-Object -Unique)), (Join-Sorted ($urlFiles | Where-Object { (Get-Hash $_) -ne $urlBefore[$_] }))) '0/戻した/'
+
+        Write-Section 'インターネット ショートカット（.url）: 共有フォルダのパスで指定'
+        $urlsS = Join-Path $workRoot 'urls-s'
+        Build-Urls $urlsS
+        $run = Invoke-Tool 'url-share' @('-Path', $urlsS, '-From', "$O\data", '-To', "$N\data", '-Force')
+        Assert-Equal '.url: 共有フォルダのパスで指定（%XX の形・UTF-7 の行）' ('{0}/{1}/{2}' -f $run.Code, (Read-UrlFile "$urlsS\u-pct.url").'InternetShortcut|URL', (Read-UrlFile "$urlsS\u-file.url").'InternetShortcut.W|URL') "0/$NUrl/data/%E5%96%B6%E6%A5%AD/%E6%9C%88%E5%A0%B1.xlsx/$NUrl/data/営業/月報.xlsx"
+
+        Write-Section '元に戻す: 確認・戻せないもの・名前と値'
+        # 名前に .. を含むもの（1.1.0 のレビューの指摘: 控えの場所の確かめ方のせいで戻せなかった）と、
+        # 255 文字を超えて空白で始まる引数（1.1.0 のレビューの指摘: CSV から元の値に戻せず「置き換えた後に変わった」になっていた）
+        function New-Rst([string]$Name) {
+            $dir = Join-Path $workRoot $Name
+            New-Link "$dir\r-a.lnk" "$O\data\dept"
+            New-Link "$dir\r-b.lnk" "$O\data\dept\report.xlsx"
+            New-Link "$dir\r-c.lnk" "$O\data\dept"
+            New-Link "$dir\r..dots.lnk" "$O\data\dept"
+            New-Link "$dir\r-space.lnk" 'C:\Windows\notepad.exe' @{ Arguments = (' -x "' + "$O\data\dept" + '" ' + ('a' * 300)) }
+            $dir
+        }
+        $r1 = New-Rst 'rst1'
+        $r1Before = Get-LinkHashes $r1
+        Assert-Equal '戻す準備: 引数は空白で始まり、255 文字を超える' ('{0}/{1}' -f (Read-Link "$r1\r-space.lnk").Arguments.StartsWith(' -x '), ((Read-Link "$r1\r-space.lnk").Arguments.Length -gt 255)) 'True/True'
+        $rep1 = Invoke-Tool 'rst1-replace' @('-Path', $r1, '-From', '127.0.0.1', '-To', 'localhost', '-Force')
+        $res1 = Invoke-Tool 'rst1-restore' @('-Restore', $rep1.Dir, '-Force')
+        Assert-Equal '名前に .. を含むもの・空白で始まる長い引数も戻せる' ('{0}/{1}/{2}/{3}' -f $rep1.Code, $res1.Code, (Get-ResultList (Read-Restored $res1.Dir).Rows), (Get-ChangedNames $r1Before (Get-LinkHashes $r1))) '0/0/r..dots.lnk=戻した,r-a.lnk=戻した,r-b.lnk=戻した,r-c.lnk=戻した,r-space.lnk=戻した/'
+
+        # 確認で N
+        $r2 = New-Rst 'rst2'
+        $rep2 = Invoke-Tool 'rst2-replace' @('-Path', $r2, '-From', '127.0.0.1', '-To', 'localhost', '-Force')
+        $r2After = Get-LinkHashes $r2
+        $run = Invoke-Tool 'rst2-no' @('-Restore', $rep2.Dir) 'N'
+        $rx = Read-Restored $run.Dir
+        Assert-Equal '確認で N: 戻さない・終了コード 0・控えを作らない' ('{0}/{1}/{2}/{3}/{4}' -f $run.Code, $run.Log.Contains('戻しませんでした'), (Join-Sorted ($rx.Rows | ForEach-Object { $_.'結果' } | Select-Object -Unique)), (Get-ResultNames $run.Dir), (Get-ChangedNames $r2After (Get-LinkHashes $r2))) '0/True/戻さなかった/restored.csv,summary.txt/'
+        Assert-Equal '確認で N: 戻した控えは空欄' (@($rx.Rows | Where-Object { $_.'戻した控え' }).Count) 0
+        # 確認できない（標準入力が NUL）
+        $nulOut = Join-Path $workRoot 'out\rst2-nul'
+        $run = Invoke-ViaCmd ('"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}" -Restore "{2}" -OutputFolder "{3}"' -f $Exe, $tool, $rep2.Dir, $nulOut)
+        Assert-Equal '確認できないときは戻さずに止める' ('{0}/{1}/{2}/{3}' -f $run.Code, $run.Log.Contains('確認できないため、戻さずに止めました。確認せずに戻すときは -Force を付けてください'), [bool](Get-RunDir $nulOut), (Get-ChangedNames $r2After (Get-LinkHashes $r2))) '1/True/False/'
+        # 戻せないもの: ショートカットがない・控えの中身が違う・控えがない・読み取り専用
+        [IO.File]::Delete("$r2\r-a.lnk")
+        $r2Backups = @{}
+        foreach ($row in (Read-Result $rep2.Dir).Shortcuts) { $r2Backups[(Split-Path -Leaf $row.'ショートカット')] = Join-Path $rep2.Dir $row.'控え' }
+        [IO.File]::Copy("$r2\r-c.lnk", $r2Backups['r-b.lnk'], $true)
+        [IO.File]::Delete($r2Backups['r-c.lnk'])
+        [IO.File]::SetAttributes("$r2\r..dots.lnk", [IO.FileAttributes]::ReadOnly)
+        $run = Invoke-Tool 'rst2-cannot' @('-Restore', $rep2.Dir, '-Force')
+        $rx = Read-Restored $run.Dir
+        $notes = @{}
+        foreach ($row in $rx.Rows) { $notes[(Split-Path -Leaf $row.'ショートカット')] = $row.'備考' }
+        Assert-Equal '戻せないもの: 結果と終了コード' ('{0}/{1}' -f $run.Code, (Get-ResultList $rx.Rows)) '1/r..dots.lnk=戻せない,r-a.lnk=戻せない,r-b.lnk=戻せない,r-c.lnk=戻せない,r-space.lnk=戻した'
+        Assert-Equal '戻せないもの: 理由' ('{0}|{1}|{2}|{3}' -f $notes['r-a.lnk'], $notes['r-b.lnk'], $notes['r-c.lnk'], $notes['r..dots.lnk']) ('ショートカットが見つかりません（消されたか、名前や場所が変わりました）|控えの中身が、置き換える前の値（shortcuts.csv）と合いません（リンク先）|控えが見つかりません: {0}|読み取り専用のファイルです' -f $r2Backups['r-c.lnk'])
+        Assert-Equal '戻せないもの: 件数の行' ($rx.Text.Contains("`n戻すショートカット 1 件`n戻せないショートカット 4 件（ショートカットがない 1 件・控えの中身が違う 1 件・控えがない 1 件・読み取り専用 1 件）`n")) 'True'
+        Assert-Equal '戻せないもの: 予定の表に理由を付ける' ('{0}/{1}' -f $rx.Text.Contains('戻せない（控えの中身が違う）'), $rx.Text.Contains('戻せない（読み取り専用）')) 'True/True'
+        [IO.File]::SetAttributes("$r2\r..dots.lnk", [IO.FileAttributes]::Normal)
+
+        # 本物の環境では起きない条件（ツールを書き換えたコピー）
+        $r3 = New-Rst 'rst3'
+        $rep3 = Invoke-Tool 'rst3-replace' @('-Path', $r3, '-From', '127.0.0.1', '-To', 'localhost', '-Force')
+        $r3After = Get-LinkHashes $r3
+        $patched = New-PatchedTool 'restore-verify' "if (-not (Test-SameBytes (Read-FileBytes `$entry.Long) `$entry.SourceBytes)) { throw" "if (`$true) { throw"
+        $run = Invoke-Tool 'rst3-verify' @('-Restore', $rep3.Dir, '-Force') -ToolPath $patched
+        $rx = Read-Restored $run.Dir
+        Assert-Equal '戻した後の読み直しが合わない: 失敗・戻す前の内容に書き直す' ('{0}/{1}/{2}/{3}' -f $run.Code, (Join-Sorted ($rx.Rows | ForEach-Object { $_.'結果' } | Select-Object -Unique)), (Join-Sorted ($rx.Rows | ForEach-Object { $_.'備考' } | Select-Object -Unique)), (Get-ChangedNames $r3After (Get-LinkHashes $r3))) '1/失敗/戻した後に読み直した中身が、控えと一致しません（戻す前の内容に書き直しました）/'
+        Assert-Equal '戻した後の読み直しが合わない: 結果の行' $rx.Text.Contains('結果: 戻せなかったショートカットがあります  戻した 0 件  失敗 5 件') 'True'
+        $patched = New-PatchedTool 'restore-hash' 'if ([BitConverter]::ToString($sha256.ComputeHash($bytes)) -ne $entry.Hash) {' 'if ($true) {'
+        $run = Invoke-Tool 'rst3-hash' @('-Restore', $rep3.Dir, '-Force') -ToolPath $patched
+        $rx = Read-Restored $run.Dir
+        Assert-Equal '調べた後に変わった: 戻さず、控えも作らない' ('{0}/{1}/{2}/{3}' -f $run.Code, (Join-Sorted ($rx.Rows | ForEach-Object { $_.'備考' } | Select-Object -Unique)), (Get-ResultNames $run.Dir), (Get-ChangedNames $r3After (Get-LinkHashes $r3))) '1/調べた後に変更されたため、戻していません/restored.csv,summary.txt/'
+        # 確認を待つ間の Ctrl+C（Read-Host が止められたことを、パイプラインの停止の例外で再現する）
+        $patched = New-PatchedTool 'restore-ask-ctrlc' "try { `$answer = Read-Host '元に戻しますか？ [Y] はい  [N] いいえ' } catch { Stop-WithError `$cannotAsk }" 'throw (New-Object Management.Automation.PipelineStoppedException)'
+        $run = Invoke-Tool 'rst3-ask-ctrlc' @('-Restore', $rep3.Dir) -ToolPath $patched
+        $i = [array]::IndexOf([string[]]$run.Lines, '中断しました。結果は保存していません。')
+        Assert-Equal '確認を待つ間の Ctrl+C: 改行してから「中断しました」・保存しない・戻さない・終了コード 0' ('{0}/{1}/{2}/{3}' -f $(if ($i -gt 0) { $run.Lines[$i - 1] -eq '' } else { "(行がない: $i)" }), ($null -eq $run.Dir), (Get-ChangedNames $r3After (Get-LinkHashes $r3)), $run.Code) 'True/True//0'
+
+        # 1.0.2 で置き換えた結果も戻せる（git から 1.0.2 を取り出せるときだけ）。1.0.2 の CSV は、255 文字を超えて空白で始まる値を
+        # そのまま書くため、元の値を読み取れず「戻せない（控えの中身が違う）」になる（README に書いたとおり）
+        $oldTool = Join-Path $workRoot 'v102\Update-ShortcutTarget.ps1'
+        [void][IO.Directory]::CreateDirectory((Split-Path $oldTool))
+        $gitOk = $false
+        if (Get-Command git -ErrorAction SilentlyContinue) {
+            $null = & cmd.exe /d /c ('git -C "{0}" show "Update-ShortcutTarget-v1.0.2:tools/Update-ShortcutTarget/Update-ShortcutTarget.ps1" > "{1}" 2> nul' -f (Join-Path $PSScriptRoot '..'), $oldTool)
+            $gitOk = $LASTEXITCODE -eq 0 -and [IO.File]::Exists($oldTool) -and (Get-Item -LiteralPath $oldTool).Length -gt 0
+        }
+        if ($gitOk) {
+            $r4 = New-Rst 'rst4'
+            $r4Before = Get-LinkHashes $r4
+            $rep4 = Invoke-Tool 'rst4-replace-102' @('-Path', $r4, '-From', '127.0.0.1', '-To', 'localhost', '-Force') -ToolPath $oldTool
+            $res4 = Invoke-Tool 'rst4-restore' @('-Restore', $rep4.Dir, '-Force')
+            $rx = Read-Restored $res4.Dir
+            Assert-Equal '1.0.2 で置き換えた結果を戻す' ('{0}/{1}/{2}/{3}' -f (Get-FirstLine $rep4.Dir 'summary.txt'), (Get-ResultList $rx.Rows), (Get-ChangedNames $r4Before (Get-LinkHashes $r4) @('r-a.lnk', 'r-b.lnk', 'r-c.lnk', 'r..dots.lnk')), (@($rx.Rows | Where-Object { $_.'ショートカット' -like '*r-space.lnk' } | ForEach-Object { $_.'備考' }) -join '')) 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.2)/r..dots.lnk=戻した,r-a.lnk=戻した,r-b.lnk=戻した,r-c.lnk=戻した,r-space.lnk=戻せない//控えの中身が、置き換える前の値（shortcuts.csv）と合いません（引数）'
+        } else {
+            Write-Skip '1.0.2 で置き換えた結果を戻す' 'git か、1.0.2 のタグがないため'
+        }
+
+        Write-Section '元に戻す: 止まるとき'
+        $xl = Join-Path $workRoot 'excel-saved'
+        [void][IO.Directory]::CreateDirectory($xl)
+        foreach ($name in 'shortcuts.csv', 'changes.csv') { [IO.File]::WriteAllText("$xl\$name", ([IO.File]::ReadAllText((Join-Path $rep2.Dir $name))).Replace('"', ''), $cp932) }
+        $restoreCases = @(
+            , @('-Restore と -Path', @('-Restore', $rep2.Dir, '-Path', $main), '-Restore のときは、-Path・-From・-To・-Exclude は指定できません')
+            , @('-Restore と -From', @('-Restore', $rep2.Dir, '-From', '127.0.0.1'), '-Restore のときは、-Path・-From・-To・-Exclude は指定できません')
+            , @('-Restore と -NoSave', @('-Restore', $rep2.Dir, '-NoSave'), '元に戻すときは -NoSave を使えません（今のファイルを控えられないため）')
+            , @('-Restore のフォルダがない', @('-Restore', (Join-Path $workRoot 'no\such')), ('-Restore のフォルダが見つかりません: {0}\no\such' -f $workRoot))
+            , @('調べるだけの結果のフォルダ', @('-Restore', $inventoryDir), ('置き換えたときの結果のフォルダではありません（shortcuts.csv と changes.csv がありません）: {0}' -f $inventoryDir))
+            , @('-Restore で戻した結果のフォルダ', @('-Restore', $res1.Dir), ('置き換えたときの結果のフォルダではありません（shortcuts.csv と changes.csv がありません）: {0}' -f $res1.Dir))
+            , @('Excel で保存し直した CSV', @('-Restore', $xl), ('shortcuts.csv を読めません。Excel で保存し直したものは読めないことがあります: {0}\shortcuts.csv（「ショートカット」の列がありません）' -f $xl))
+        )
+        foreach ($case in $restoreCases) {
+            $stopOut = Join-Path $workRoot ('out\stop-' + [array]::IndexOf($restoreCases, $case))
+            $run = Invoke-Plain ($case[1] + @('-OutputFolder', $stopOut))
+            Assert-Equal ('止まる: ' + $case[0]) ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains($case[2]), [IO.Directory]::Exists($stopOut)) '1/True/False'
+        }
+        $run = Invoke-ViaCmd ('"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}" -Restore "{2}\" -Force "a b"' -f $Exe, $tool, $rep2.Dir)
+        Assert-Equal '-Restore "パス\" の後ろに空白を含む値: 引用符のヒント' ('{0}/{1}' -f $run.Code, $run.Log.Contains('-Restore の値に引用符（"）が残っています')) '1/True'
+
         Write-Section '本物の環境では起きない条件（ツールを書き換えたコピー）'
         $pt = Join-Path $workRoot 'pt'
         function Reset-Pt { foreach ($name in 'p-a', 'p-b', 'p-c') { if ([IO.File]::Exists("$pt\$name.lnk")) { [IO.File]::Delete("$pt\$name.lnk") }; New-Link "$pt\$name.lnk" "$O\data\dept" } }
@@ -657,6 +916,10 @@ try {
         $run = Invoke-Plain @('-Path', $pt, '-From', '127.0.0.1', '-To', 'localhost', '-Force', '-OutputFolder', $longOut)
         $longDir = Get-RunDir $longOut
         Assert-Equal '260 文字を超える保存先にも、結果と控えを保存する' ('{0}/{1}/{2}' -f $run.Code, (Get-ResultNames $longDir), (@((Read-Result $longDir).Shortcuts | Where-Object { $_.'結果' -eq '置き換えた' }).Count)) '0/backup,changes.csv,shortcuts.csv,skipped.csv,summary.txt/3'
+        # 1.0.2 は、\\?\ 付きの保存先で 5.1 の Join-Path が失敗し、保存できなかった（1.1.0 で直した）
+        $qOut = Join-Path $workRoot 'out\qq'
+        $run = Invoke-Plain @('-Path', $pt, '-OutputFolder', ('\\?\' + $qOut))
+        Assert-Equal '\\?\ 付きの保存先' ('{0}/{1}/{2}' -f $run.Code, [bool](Get-RunDir $qOut), $run.Log.Contains(('保存先: {0}\ShortcutTarget_' -f $qOut))) '0/True/True'
 
         Write-Section 'Ctrl+C（置き換えるときは、コンソールのキーの入力として受け取って止める）'
         $keyScript = New-HelperScript 'send-ctrlc.ps1' @(
@@ -771,11 +1034,11 @@ try {
     Assert-Equal 'どのパラメーターにも当たらない引数（日本語の案内を出して止める）' ('{0}/{1}' -f $unknownRun.Code, $unknownRun.Log.Contains('どのパラメーターにも当たらない引数があります: -NoSuchName')) '1/True'
     $cmdBase = '"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $Exe, $tool
     $run = Invoke-ViaCmd ('{0} -NoSave -From 127.0.0.1 -Path "{1}\"' -f $cmdBase, $main)
-    Assert-Equal '最後の引数が "パス\"' ('{0}/{1}' -f $run.Code, $run.Log.Contains('127.0.0.1 を指すもの 16 件')) '0/True'
+    Assert-Equal '最後の引数が "パス\"' ('{0}/{1}' -f $run.Code, $run.Log.Contains('127.0.0.1 を指すもの 18 件')) '0/True'
     $run = Invoke-ViaCmd ('{0} -Path "{1}\" -From 127.0.0.1 -NoSave' -f $cmdBase, $main)
     Assert-Equal '"パス\" の後ろに引数: ヒントを出して止まる（%ERRORLEVEL% は 1）' ('{0}/{1}/{2}/{3}' -f $run.Code, $run.Log.Contains('-Path の値に引用符'), $run.Log.Contains('最後に \ を付けないでください'), $run.Log.Contains('ショートカットのリンク先置き換え (')) '1/True/True/False'
     $run = Invoke-ViaCmd ('{0} -Path ''{1}'' -From ''127.0.0.1'',''127.0.0.10'' -NoSave' -f $cmdBase, $main)
-    Assert-Equal 'cmd で '' で囲んだ -Path と -From' ('{0}/{1}' -f $run.Code, $run.Log.Contains('を指すもの 18 件')) '0/True'
+    Assert-Equal 'cmd で '' で囲んだ -Path と -From' ('{0}/{1}' -f $run.Code, $run.Log.Contains('を指すもの 20 件')) '0/True'
     if ($hasShare) {
         # 前の項目で置き換えた後なので、置き換える前の状態に作り直す
         Reset-Pt
@@ -795,7 +1058,7 @@ try {
     $cases = @(
         @('-Path なし', @('-From', '127.0.0.1'), '調べるフォルダかショートカットを -Path で指定してください'),
         @('存在しないパス', @('-Path', (Join-Path $workRoot 'no\such')), "フォルダかファイルが見つかりません: $workRoot\no\such"),
-        @('.lnk でないファイル', @('-Path', $memo), "ショートカット（.lnk）ではありません: $memo"),
+        @('.lnk でも .url でもないファイル', @('-Path', $memo), "ショートカット（.lnk か .url）ではありません: $memo"),
         @('片方がもう片方の中', @('-Path', "$main,$main\sub"), "指定したフォルダの片方が、もう片方の中にあります: $main と $main\sub"),
         @('同じフォルダを 2 回', @('-Path', "$main,$main\"), "指定したフォルダの片方が、もう片方の中にあります: $main と $main"),
         @('-To だけ', @('-Path', $main, '-To', 'localhost'), '-To を使うときは、置き換える前のサーバーを -From で指定してください'),
@@ -824,7 +1087,7 @@ try {
     $clmCode = $LASTEXITCODE
     Assert-Equal '制約付き言語モード: 止まる' ('{0}/{1}/{2}' -f $clmCode, $clm.Contains('制約付き言語モードでは使えません（AppLocker や WDAC でスクリプトの実行が制限されている環境です）'), (Test-Path -LiteralPath "$workRoot\clm")) '1/True/False'
     $help = (@(& $Exe -NoProfile -ExecutionPolicy Bypass -Command ("Get-Help '{0}' -Full | Out-String -Width 300" -f $tool) 2>&1) | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}' -f $help.Contains('ショートカット（.lnk）のリンク先にある共有フォルダのサーバーを'), $help.Contains('Update-ShortcutTarget 1.0.2'), $help.Contains('Copyright (c) 2026 結進舎')) 'True/True/True'
+    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}/{3}' -f $help.Contains('ショートカット（.lnk・.url）のリンク先にある共有フォルダのサーバーを'), $help.Contains('Update-ShortcutTarget 1.1.0'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('-Restore')) 'True/True/True/True'
 
     Write-Section '地域設定'
     # 日付と数値の書式が、OS の地域設定によって変わらないこと
@@ -847,6 +1110,10 @@ try {
     # 1. コメント・作業フォルダが 261 文字以上のもの（long-comment・long-wd）と、@ で始まるコメント（k-indirect）は、上の棚卸しと置き換えで確かめている
     # 2. 控えの名前と、README の方法で戻せること（「元に戻す」）
     # 3. サーバーそのもの（j-server）、\\.\pipe（l-pipe）、前の結果のフォルダの除外、長くなりすぎるもの（limdir）、つながらないサーバー（127.0.0.2）
+    # 1.1.0 のレビューの指摘:
+    #   名前に .. を含むものを戻せなかった（r..dots）、.url を Windows と違う読み方で読んでいた（u-edited・u-empty・u-quoted）、
+    #   255 文字を超えて空白で始まる値を CSV から戻せなかった（r-space）、restored.csv の戻した控えが戻さなかった行にも入っていた。
+    #   調べるループで 1 件ごとに関数を呼んでいた（遅くなるだけで結果は変わらないので、テストでは確かめない）
     '  （ほかの項目で確かめている）'
 } catch {
     '  FAIL  テストが途中で止まりました: {0}（{1} 行目）' -f $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber
