@@ -1574,7 +1574,7 @@ function Resolve-FullPath([string]$Text) {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
         $full = [IO.Path]::GetFullPath($full)
     } catch { }
-    if ($full -notmatch '^[A-Za-z]:\\$') { $full = $full.TrimEnd('\') }
+    if ($full -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$') { $full = $full.TrimEnd('\') }
     return $full
 }
 
