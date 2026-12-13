@@ -262,7 +262,7 @@ try {
     $row = $x.Matches | Select-Object -First 1
     Assert-Equal 'matches.csv の 1 行' ('{0}|{1}|{2}|{3}' -f $row.'一致した語', $row.'一致した行', $row.'文字コード', ($row.'最終更新日時' -match '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}$')) 'hit|line 05 hit|UTF-8|True'
     Assert-Equal '結果の行' (Get-ResultText $run.Log) '結果: 一致 4 行（1 ファイル）   調べたファイル 1 件'
-    Assert-Equal 'summary の 1 行目' $x.Lines[0] 'ログ横断検索 (Search-Log 1.0.1)'
+    Assert-Equal 'summary の 1 行目' $x.Lines[0] 'ログ横断検索 (Search-Log 1.0.2)'
     Assert-Equal 'summary の対象の行' ([regex]::IsMatch($x.Lines[1], ('^対象: {0}（\*\.log, \*\.txt）   \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}   {1}$' -f [regex]::Escape($ctxDir), [regex]::Escape([Environment]::MachineName)))) 'True'
     Assert-Equal 'summary の検索の行' $x.Lines[2] '検索: hit（大文字と小文字を区別しない）   前 2 行・後ろ 2 行'
     Assert-Equal 'summary のファイルごとの件数' ($x.Lines[-1]) ('         4 行  UTF-8      {0}' -f $ctxFile)

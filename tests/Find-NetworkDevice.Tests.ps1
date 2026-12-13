@@ -237,7 +237,7 @@ try {
     Assert-Equal '件数の行' ([regex]::Match($run.Log, '機器 \S+ 台（[^）]*）').Value) '機器 3 台（ping に応答 3・応答なし 0）'
     Assert-Equal '対象の行' $run.Log.Contains('対象: 127.0.0.9-127.0.0.11（127.0.0.9 ～ 127.0.0.11・3 件）') 'True'
     Assert-Equal '対象の行は 1 回だけ' ([regex]::Matches($run.Log, '対象: ').Count) 1
-    Assert-Equal '先頭の行' $run.Log.StartsWith('ネットワークの機器一覧 (Find-NetworkDevice 1.0.1)') 'True'
+    Assert-Equal '先頭の行' $run.Log.StartsWith('ネットワークの機器一覧 (Find-NetworkDevice 1.0.2)') 'True'
     Assert-Equal '保存先の行' $run.Log.Contains(('保存先: {0}' -f $run.Dir)) 'True'
 
     Write-Section 'CSV とテキストの形'
@@ -251,7 +251,7 @@ try {
         Assert-Equal ('{0} は BOM 付き UTF-8' -f $name) ($head -join ',') '239,187,191'
     }
     $summary = @([IO.File]::ReadAllLines((Join-Path $run.Dir 'summary.txt')))
-    Assert-Equal 'summary.txt の先頭' $summary[0] 'ネットワークの機器一覧 (Find-NetworkDevice 1.0.1)'
+    Assert-Equal 'summary.txt の先頭' $summary[0] 'ネットワークの機器一覧 (Find-NetworkDevice 1.0.2)'
     Assert-Equal 'summary.txt に対象の行' (@($summary | Where-Object { $_ -like '対象: *' }).Count) 1
     Assert-Equal 'summary.txt に表の行' (@($summary | Where-Object { $_ -like ' 127.0.0.*' }).Count) 3
     Assert-Equal 'summary.txt の最後は保存先' $summary[-1] ('保存先: {0}' -f $run.Dir)

@@ -352,7 +352,7 @@ try {
     $s = Read-Result $snapDir
     $info = @{}
     foreach ($row in @($s.Snapshot | Where-Object { $_.'種類' -eq '情報' })) { $info[$row.'相対パス'] = $row.'状態' }
-    Assert-Equal '保存: 情報の行' ('{0}/{1}/{2}/{3}' -f $info['ツール'], $info['フォルダ'], $info['ハッシュ'], $info['除外']) "Compare-Folder 1.0.1/$work/SHA-256/*.tmp"
+    Assert-Equal '保存: 情報の行' ('{0}/{1}/{2}/{3}' -f $info['ツール'], $info['フォルダ'], $info['ハッシュ'], $info['除外']) "Compare-Folder 1.0.2/$work/SHA-256/*.tmp"
     Assert-Equal '保存: 時間帯' $info['時間帯'] ([TimeZoneInfo]::Local.Id)
     Assert-Equal '保存: 除外したファイルは載せない' (@($s.Snapshot | Where-Object { $_.'相対パス' -eq 'old.tmp' }).Count) 0
     Assert-Equal '保存: ハッシュ' (@($s.Snapshot | Where-Object { $_.'相対パス' -eq 'sub\c.txt' }) | ForEach-Object { $_.'ハッシュ' }) (Get-FileHash -LiteralPath "$work\sub\c.txt").Hash

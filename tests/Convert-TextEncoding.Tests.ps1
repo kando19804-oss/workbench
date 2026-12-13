@@ -363,7 +363,7 @@ try {
     Assert-Equal 'files.csv の並び（判定できないもの）' (($order | Where-Object { @('utf8bom-bad.txt', 'utf16-bad.txt', 'unknown.txt', 'nec.txt') -contains $_ }) -join ',') 'nec.txt,unknown.txt,utf16-bad.txt,utf8bom-bad.txt'
     Assert-Equal 'files.csv の並び（同じ文字コードと改行の中はパスの順）' (($order | Where-Object { @('ascii.csv', 'noline.txt', 'empty.txt', 'nul-late.txt', 'mixed.txt', 'cr.txt', 'big.log', '[a]\f[1].txt') -contains $_ }) -join ',') 'cr.txt,ascii.csv,[a]\f[1].txt,big.log,empty.txt,noline.txt,nul-late.txt,mixed.txt'
     $summaryText = $x.Lines -join "`n"
-    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] '文字コード判定・変換 (Convert-TextEncoding 1.0.2)'
+    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] '文字コード判定・変換 (Convert-TextEncoding 1.0.3)'
     Assert-Equal 'summary の対象の行' ([regex]::IsMatch((@($x.Lines) + '' + '')[1], ('^対象: {0}（既定の拡張子）   \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}   {1}$' -f [regex]::Escape($det), [regex]::Escape($env:COMPUTERNAME)))) 'True'
     Assert-Equal '内訳は件数の多い順' ([regex]::IsMatch($summaryText, '■ 文字コードと改行の内訳\n 文字コード\s+改行\s+件数\n UTF-8（BOM なし）\s+LF\s+5\n')) 'True'
     Assert-Equal 'summary の件数の行' ([regex]::IsMatch($summaryText, ('\nファイル {0} 件  所要 \d+\.\d秒\nスキップ 2 件（権限なし）  たどらなかったリンク 1 件\n保存先: ' -f ($detFiles.Count + 2)))) 'True'

@@ -334,7 +334,7 @@ exit $LASTEXITCODE
     Assert-Equal 'フォルダの名前' ((Split-Path -Leaf $run.Dir) -match ('^NameResolution_{0}_\d{{8}}_\d{{6}}$' -f [regex]::Escape($env:COMPUTERNAME))) 'True'
     Assert-Equal '聞いた問い合わせ（A と AAAA を 1 回ずつ、この DNS サーバーだけ）' (($run.Queries | ForEach-Object { ($_ -split ' ')[0..2] -join ' ' }) -join ',') '10.0.0.53 A web.test,10.0.0.53 AAAA web.test'
     Assert-Equal 'hosts とキャッシュを使わない指定' (Get-QueryCount $run '* DnsOnly=True NoHostsFile=True') 2
-    foreach ($part in @('名前解決確認 (Test-NameResolution 1.0.1)', '（管理者: ', '対象 1 件   DNS サーバー: 10.0.0.53（OS の設定）', ('hosts: {0}（有効な行 0 件）' -f $run.HostsFile), '結果: OK 1 件  注意 0 件  引けない 0 件  所要 ', ('保存先: {0}' -f $run.Dir))) {
+    foreach ($part in @('名前解決確認 (Test-NameResolution 1.0.2)', '（管理者: ', '対象 1 件   DNS サーバー: 10.0.0.53（OS の設定）', ('hosts: {0}（有効な行 0 件）' -f $run.HostsFile), '結果: OK 1 件  注意 0 件  引けない 0 件  所要 ', ('保存先: {0}' -f $run.Dir))) {
         Assert-Equal "画面の表示: $part" (Test-Contains $run.Log $part) 'True'
     }
     $summary = ConvertTo-FlatText ([IO.File]::ReadAllText((Join-Path $run.Dir 'summary.txt')))

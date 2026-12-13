@@ -1232,7 +1232,7 @@ exit $LASTEXITCODE
     Assert-Equal '並べる: skipped.csv（使わなかったフォルダ）' (@($mSkips | Where-Object { $_.Contains('|結果のフォルダ|') } | Sort-Object) -join ' / ') ('|読めない|結果のフォルダ|{0}（parameters.csv の形が違います。Excel で上書き保存したものは読めません） / AP01|使わなかった|結果のフォルダ|{1}（同じサーバーの新しい結果があるため）' -f $broken, $oldAp01)
 
     Write-Section '並べた結果の画面（-Merge）'
-    Assert-Equal '画面: 1 行目' $m.Lines[0] 'パラメータシート出力 (Get-ServerInventory 1.1.0)'
+    Assert-Equal '画面: 1 行目' $m.Lines[0] 'パラメータシート出力 (Get-ServerInventory 1.1.1)'
     Assert-Equal '画面: 2 行目' ([regex]::IsMatch($m.Lines[1], '^結果を並べます   \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$')) 'True'
     Assert-Equal '画面: 並べた結果' (Get-LinesAt $m.Lines '■ 並べた結果（3 台）' 5) '■ 並べた結果（3 台） /  ホスト名  実行日時             管理者  版 /  AP01      2026-12-10 21:30:00  はい    1.1.0 /  AP02      2026-12-10 21:35:12  はい    1.1.0 /  DB01      2026-12-10 21:40:03  いいえ  1.0.1'
     $screenBlocks = @(

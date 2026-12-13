@@ -309,7 +309,7 @@ try {
     Assert-Equal '指定の列は空（-Process なし）' (@($x.Processes | Where-Object { $_.'指定' -ne '' }).Count) 0
     $allText = (@(Get-ChildItem -LiteralPath $run.Dir -Filter '*.csv' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n")
     Assert-Equal 'CSV に -0.0 がない（7 も 5.1 と同じ）' ([regex]::IsMatch($allText, '"-0(\.0+)?"')) 'False'
-    Assert-Equal 'まとめ: 1 行目' $x.Lines[0] '性能の記録 (Measure-Performance 1.0.0)'
+    Assert-Equal 'まとめ: 1 行目' $x.Lines[0] '性能の記録 (Measure-Performance 1.0.1)'
     Assert-Equal 'まとめ: 対象の行' ([regex]::IsMatch($x.Text, ('対象: {0}（管理者: {1}）' -f [regex]::Escape($env:COMPUTERNAME), $(if ($isAdmin) { 'はい' } else { 'いいえ' })))) 'True'
     Assert-Equal 'まとめ: CPU の行に論理プロセッサの数' ([regex]::IsMatch($x.Text, ('（論理プロセッサ {0}）   メモリ [\d,]+\.\d GB' -f [Environment]::ProcessorCount))) 'True'
     Assert-Equal 'まとめ: 記録の行' ($x.Text.Contains('記録: 1 秒ごと・3 分間（') -and $x.Text.Contains('プロセス: CPU とメモリの上位 5 件')) 'True'

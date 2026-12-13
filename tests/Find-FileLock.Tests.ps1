@@ -733,7 +733,7 @@ exit $LASTEXITCODE
     foreach ($t in '1', '4', '64') { $parRuns[$t] = Invoke-Fake $par 'byname' '' -Threads $t }
     $p1 = $parRuns['1']
     Assert-Equal '-Threads 1: 終了コード' $p1.Code '2'
-    Assert-Equal '-Threads 1: 版' (($p1.Summary -split "`r?`n")[0]) 'ファイルロック特定 (Find-FileLock 1.1.0)'
+    Assert-Equal '-Threads 1: 版' (($p1.Summary -split "`r?`n")[0]) 'ファイルロック特定 (Find-FileLock 1.1.1)'
     Assert-Equal '-Threads 1: 調べた数' (Test-Contains $p1.Log '調べた数: ファイル 60 件  フォルダ 6 件   同時に問い合わせた数: 1') 'True'
     Assert-Equal '-Threads 1: 使っているプロセスの行（10 ファイル × 2）' $p1.Rows.Count '20'
     Assert-Equal '-Threads 1: スキップの件数' (Test-Contains $p1.Log 'スキップ 21 件（権限なし 11・その他のエラー 10）') 'True'

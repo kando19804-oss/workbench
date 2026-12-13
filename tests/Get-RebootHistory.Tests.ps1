@@ -1256,7 +1256,7 @@ try {
     $clmCode = $LASTEXITCODE
     Assert-Equal '制約付き言語モード: 止まる' ('{0}/{1}/{2}' -f $clmCode, $clm.Contains('制約付き言語モードでは使えません（AppLocker や WDAC でスクリプトの実行が制限されている環境です）'), (Test-Path -LiteralPath "$workRoot\clm")) '1/True/False'
     $help = (@(& $Exe -NoProfile -ExecutionPolicy Bypass -Command ("Get-Help '{0}' -Full | Out-String -Width 300" -f $tool) 2>&1) | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal 'ヘルプの .NOTES' ('{0}/{1}/{2}/{3}' -f $help.Contains('Get-RebootHistory 1.0.1'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('Released under the MIT License.'), $help.Contains('https://github.com/kando19804-oss/workbench/blob/main/LICENSE')) 'True/True/True/True'
+    Assert-Equal 'ヘルプの .NOTES' ('{0}/{1}/{2}/{3}' -f $help.Contains('Get-RebootHistory 1.0.2'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('Released under the MIT License.'), $help.Contains('https://github.com/kando19804-oss/workbench/blob/main/LICENSE')) 'True/True/True/True'
     Assert-Equal 'ヘルプのパラメーター' (@(@('Since', 'Until', 'Path', 'OutputFolder', 'NoSave') | Where-Object { -not $help.Contains("-$_") }) -join ',') ''
 
     Write-Section 'Ctrl+C で中断'

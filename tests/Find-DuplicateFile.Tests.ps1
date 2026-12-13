@@ -601,7 +601,7 @@ public static class WorkbenchTestFileTime {
     New-TextFile "$view\memo (1).txt" 'memo2'
     New-TextFile "$view\孤児 - コピー.txt" 'x'
     $vr = Invoke-Tool 'view' @('-Path', $view, '-MinSize', '1KB')
-    Assert-Equal '先頭の行' $vr.Log.StartsWith('重複ファイル検出 (Find-DuplicateFile 1.0.1)') 'True'
+    Assert-Equal '先頭の行' $vr.Log.StartsWith('重複ファイル検出 (Find-DuplicateFile 1.0.2)') 'True'
     Assert-Equal '対象の行' (Test-Contains $vr.Log "対象: $view") 'True'
     Assert-Equal '条件の行（1 KB）' (Test-Contains $vr.Log '条件: 内容を比べるのは 1 KB 以上のファイル') 'True'
     Assert-Equal '調べたファイルの行' ([regex]::IsMatch($vr.Log, '調べたファイル 10 件（15\.2 KB）  フォルダ 1 件  所要 \d+\.\d秒')) 'True'
@@ -634,7 +634,7 @@ public static class WorkbenchTestFileTime {
     $row = @(Get-CopyRowIn $vr "$view\孤児 - コピー.txt")[0]
     Assert-Equal '元が見つからない行は元の列が空' ('{0}/{1}/{2}' -f $row.'元と思われるファイル', $row.'元のサイズ(バイト)', $row.'元の最終更新日時') '//'
     $summary = @([IO.File]::ReadAllLines((Join-Path $vr.Dir 'summary.txt')))
-    Assert-Equal 'summary.txt の先頭' $summary[0] '重複ファイル検出 (Find-DuplicateFile 1.0.1)'
+    Assert-Equal 'summary.txt の先頭' $summary[0] '重複ファイル検出 (Find-DuplicateFile 1.0.2)'
     Assert-Equal 'summary.txt の最後は保存先' $summary[-1] "保存先: $($vr.Dir)"
     Assert-Equal 'summary.txt の見出しに上位と書かない' (@($summary | Where-Object { $_ -like '■*上位*' }).Count) 0
     Assert-Equal 'スキップがなければスキップの行を出さない' (Test-Contains $vr.Log 'スキップ') 'False'

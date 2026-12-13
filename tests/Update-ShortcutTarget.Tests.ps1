@@ -463,7 +463,7 @@ try {
     Assert-Equal '長い項目のショートカット: コメントはファイルの値のまま（最後まで）' ((Get-Row $x.Shortcuts $main 'long-comment.lnk' 'コメント').EndsWith('TAIL!')) 'True'
     Assert-Equal '除外とリンクの詳細' ('{0}|{1}|{2}' -f $details['ShortcutTarget_PC01_20260101_000000'], $details['$RECYCLE.BIN'], $details['jloop']) 'このツールの結果のフォルダ|ごみ箱・システムの管理用のフォルダ|ジャンクション'
     $summary = $x.Lines -join "`n"
-    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.1.0)'
+    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.1.1)'
     Assert-Equal 'summary の対象と日時の行' ('{0}|{1}' -f (@($x.Lines) + '' + '')[1], [regex]::IsMatch((@($x.Lines) + '' + '' + '')[2], ('^\d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}   {0}（管理者: (はい|いいえ)）$' -f [regex]::Escape($env:COMPUTERNAME)))) "対象: $main|True"
     Assert-Equal '件数の行' ([regex]::IsMatch($summary, '\nショートカット 21 件  共有フォルダを指すもの 20 件  所要 \d+\.\d秒\nスキップ 4 件（権限なし 1・読めないショートカット 3）  たどらなかったリンク 1 件  除外 2 件\n')) 'True'
     Assert-Equal 'サーバーごとの件数（件数の多い順）' ([regex]::IsMatch($summary, '■ サーバーごとの件数\n サーバー\s+件数\n 127\.0\.0\.1\s+18\n 127\.0\.0\.10\s+2\n 127\.0\.0\.1x\s+1\n')) 'True'
@@ -1096,7 +1096,7 @@ try {
     $clmCode = $LASTEXITCODE
     Assert-Equal '制約付き言語モード: 止まる' ('{0}/{1}/{2}' -f $clmCode, $clm.Contains('制約付き言語モードでは使えません（AppLocker や WDAC でスクリプトの実行が制限されている環境です）'), (Test-Path -LiteralPath "$workRoot\clm")) '1/True/False'
     $help = (@(& $Exe -NoProfile -ExecutionPolicy Bypass -Command ("Get-Help '{0}' -Full | Out-String -Width 300" -f $tool) 2>&1) | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}/{3}' -f $help.Contains('ショートカット（.lnk・.url）のリンク先にある共有フォルダのサーバーを'), $help.Contains('Update-ShortcutTarget 1.1.0'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('-Restore')) 'True/True/True/True'
+    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}/{3}' -f $help.Contains('ショートカット（.lnk・.url）のリンク先にある共有フォルダのサーバーを'), $help.Contains('Update-ShortcutTarget 1.1.1'), $help.Contains('Copyright (c) 2026 結進舎'), $help.Contains('-Restore')) 'True/True/True/True'
 
     Write-Section '地域設定'
     # 日付と数値の書式が、OS の地域設定によって変わらないこと

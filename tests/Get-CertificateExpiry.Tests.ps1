@@ -468,7 +468,7 @@ try {
     Assert-Equal '数字だけの拇印は ="..." で守る' (@($digits.Certs)[0].'拇印') '="1234567890123456789012345678901234567890"'
 
     Write-Section 'ストア: 画面の形'
-    Assert-Equal '1 行目' $run.Summary[0] '証明書期限一覧 (Get-CertificateExpiry 1.0.1)'
+    Assert-Equal '1 行目' $run.Summary[0] '証明書期限一覧 (Get-CertificateExpiry 1.0.2)'
     Assert-Equal '2 行目（日時・ホスト名・管理者）' ($run.Summary[1] -replace '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', 'DATE') ('DATE   {0}（管理者: {1}）' -f $env:COMPUTERNAME, $(if ($isAdmin) { 'はい' } else { 'いいえ' }))
     Assert-Equal '対象の行' $run.Summary[2] "対象: $storeText"
     Assert-Equal '基準の行' $run.Summary[3] '期限間近の基準: 残り 60 日以内'

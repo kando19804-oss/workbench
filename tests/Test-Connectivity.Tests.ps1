@@ -280,7 +280,7 @@ try {
     Assert-Equal '名前解決失敗: 詳細に理由' ((Get-Row $x 4).'詳細'.StartsWith('名前解決: ')) 'True'
     Assert-Equal 'ホストは ="..." の形' ('{0}|{1}' -f (Get-Row $x 1).'ホスト', (Get-Row $x 4).'ホスト') '="localhost"|="wbtest-no-such-host.invalid"'
     Assert-Equal '確認日時の形' ((Get-Row $x 1).'確認日時' -match '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}$') 'True'
-    Assert-Equal 'summary の 1 行目' $x.Lines[0] '疎通一括確認 (Test-Connectivity 1.0.2)'
+    Assert-Equal 'summary の 1 行目' $x.Lines[0] '疎通一括確認 (Test-Connectivity 1.0.3)'
     # 7.7 は -NoTypeInformation に「廃止された」と英語の警告を出し、CSV を保存するたびに表示していた（1.0.2 で直した）
     Assert-Equal 'CSV を保存しても警告を出さない（7.7 の -NoTypeInformation）' ($run.Log -match 'NoTypeInformation|廃止|obsolete') 'False'
     Assert-Equal 'summary の 2 行目（実行元）' $x.Lines[1].StartsWith(('実行元: {0}（' -f [Environment]::MachineName)) 'True'

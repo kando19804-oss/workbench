@@ -453,7 +453,7 @@ try {
         Assert-Equal 'tasks.csv の見出し' (Get-FirstLine $run.Dir 'tasks.csv') $taskHead
         Assert-Equal 'skipped.csv の見出し' (Get-FirstLine $run.Dir 'skipped.csv') '"理由","パス","詳細"'
         Assert-Equal 'skipped.csv は見出しだけ' $x.Skipped.Count 0
-        Assert-Equal 'summary の 1 行目' (Get-Line $x.Lines 0) 'タスクスケジューラ出力 (Export-TaskList 1.0.2)'
+        Assert-Equal 'summary の 1 行目' (Get-Line $x.Lines 0) 'タスクスケジューラ出力 (Export-TaskList 1.0.3)'
         $adminText = if ($isAdmin) { 'はい' } else { 'いいえ' }
         Assert-Equal 'summary の対象の行' ([regex]::IsMatch((Get-Line $x.Lines 1), ('^対象: {0}（管理者: {1}）   \d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}$' -f [regex]::Escape($env:COMPUTERNAME), $adminText))) 'True'
         Assert-Equal 'summary の範囲の行' (Get-Line $x.Lines 2) "範囲: $testDir の下"

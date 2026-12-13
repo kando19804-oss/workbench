@@ -724,7 +724,7 @@ function Remove-InheritedMark($Security) {
     $clmCode = $LASTEXITCODE
     Assert-Equal '制約付き言語モード: 止まる' ('{0}/{1}/{2}' -f $clmCode, $clm.Contains('制約付き言語モードでは使えません（AppLocker や WDAC でスクリプトの実行が制限されている環境です）'), (Test-Path -LiteralPath "$workRoot\clm")) '1/True/False'
     $help = (@(& $Exe -NoProfile -ExecutionPolicy Bypass -Command ("Get-Help '{0}' -Full | Out-String -Width 300" -f $tool) 2>&1) | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}' -f $help.Contains('共有のアクセス許可と NTFS のアクセス権の両方から一覧にします'), $help.Contains('Get-FolderPermission 1.0.0'), $help.Contains('Copyright (c) 2026 結進舎')) 'True/True/True'
+    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}' -f $help.Contains('共有のアクセス許可と NTFS のアクセス権の両方から一覧にします'), $help.Contains('Get-FolderPermission 1.0.1'), $help.Contains('Copyright (c) 2026 結進舎')) 'True/True/True'
 
     Write-Section '地域設定'
     $probe   = "[Threading.Thread]::CurrentThread.CurrentCulture = 'fi-FI'; (1234).ToString('N0')"

@@ -381,7 +381,7 @@ try {
     $skipText = Join-Sorted ($x.Skipped | ForEach-Object { '{0}:{1}:{2}' -f $_.'理由', $_.'パス'.Substring($main.Length + 1), $_.'詳細' })
     Assert-Equal 'skipped.csv（読めないフォルダ・結果のフォルダとごみ箱・ジャンクション）' $skipText (Join-Sorted @('権限なし:noread:アクセスが拒否されました', '除外指定:OldFile_PC01_20260101_000000:このツールの結果のフォルダ', '除外指定:$RECYCLE.BIN:ごみ箱・システムの管理用のフォルダ', 'リンク:jlink:ジャンクション'))
     $summary = $x.Summary
-    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] '古いファイルの整理 (Remove-OldFile 1.0.0)'
+    Assert-Equal 'summary の 1 行目' (@($x.Lines) + '')[0] '古いファイルの整理 (Remove-OldFile 1.0.1)'
     Assert-Equal '対象と日時の行' ('{0}|{1}' -f (@($x.Lines) + '' + '')[1], [regex]::IsMatch((@($x.Lines) + '' + '' + '')[2], ('^\d{{4}}-\d{{2}}-\d{{2}} \d{{2}}:\d{{2}}:\d{{2}}   {0}（管理者: (はい|いいえ)）$' -f [regex]::Escape($env:COMPUTERNAME)))) "対象: $main|True"
     Assert-Equal '条件の行' ([regex]::IsMatch($summary, '\n条件: 作成・最終更新とも 90 日以上前（\d{4}-\d{2}-\d{2} \d{2}:\d{2} より前）のファイル\n')) 'True'
     Assert-Equal '件数とスキップの行' ([regex]::IsMatch($summary, '\nファイル 17 件  古いファイル 13 件（33\.7 KB）  所要 \d+\.\d秒\nスキップ 1 件（権限なし）  たどらなかったリンク 1 件  除外 2 件\n')) 'True'
@@ -848,7 +848,7 @@ try {
     $clmCode = $LASTEXITCODE
     Assert-Equal '制約付き言語モード: 止まる' ('{0}/{1}/{2}' -f $clmCode, $clm.Contains('制約付き言語モードでは使えません（AppLocker や WDAC でスクリプトの実行が制限されている環境です）'), (Test-Path -LiteralPath "$workRoot\clm")) '1/True/False'
     $help = (@(& $Exe -NoProfile -ExecutionPolicy Bypass -Command ("Get-Help '{0}' -Full | Out-String -Width 300" -f $tool) 2>&1) | ForEach-Object { "$_" }) -join "`n"
-    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}' -f $help.Contains('指定した日数より古いファイルを一覧にし'), $help.Contains('Remove-OldFile 1.0.0'), $help.Contains('Copyright (c) 2026 結進舎')) 'True/True/True'
+    Assert-Equal 'ヘルプ（概要・ツール名と版・著作権）' ('{0}/{1}/{2}' -f $help.Contains('指定した日数より古いファイルを一覧にし'), $help.Contains('Remove-OldFile 1.0.1'), $help.Contains('Copyright (c) 2026 結進舎')) 'True/True/True'
 
     Write-Section '地域設定'
     # 日付と数値の書式が、OS の地域設定によって変わらないこと

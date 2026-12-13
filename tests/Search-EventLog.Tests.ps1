@@ -472,7 +472,7 @@ try {
         Assert-Equal ('{0} は BOM 付き UTF-8' -f $name) ($head -join ',') '239,187,191'
     }
     $summaryText = $x.Lines -join "`n"
-    Assert-Equal 'summary.txt の先頭' $x.Lines[0] 'イベントログ抽出 (Search-EventLog 1.0.2)'
+    Assert-Equal 'summary.txt の先頭' $x.Lines[0] 'イベントログ抽出 (Search-EventLog 1.0.3)'
     Assert-Equal 'summary.txt の集計' $summaryText.Contains('■ 集計（件数の多い順）') 'True'
     Assert-Equal 'summary.txt の件数の行' $summaryText.Contains('イベント 8 件（重大 1・エラー 7）') 'True'
     Assert-Equal 'summary.txt の保存先' $x.Lines[-1] ('保存先: {0}' -f $run.Dir)
