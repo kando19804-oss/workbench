@@ -70,5 +70,8 @@ FolderPermission_*/
 # Measure-Performance の実行結果（既定ではスクリプトと同じフォルダに保存される。プロセスのコマンドラインと実行ユーザーを含む）
 Performance_*/
 
+# git のない PC（テストの VM）で、前の版の結果を戻すテストに使う、前の版のツールのコピー
+tests/Update-ShortcutTarget-v1.0.2.ps1
+
 # Mac の Finder が作るファイル
 .DS_Store
