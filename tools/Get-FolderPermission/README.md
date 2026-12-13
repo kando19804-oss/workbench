@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -File .\Get-FolderPermission.ps1 -NoSave
 ## 画面の表示例
 
 ```
-アクセス権一覧 (Get-FolderPermission 1.0.0)
+アクセス権一覧 (Get-FolderPermission 1.0.1)
 対象: この PC の共有フォルダ 3 件
 2026-11-21 10:00:00   FS01（管理者: はい）
 フォルダ 12,345 件  アクセス権を変えてあるフォルダ 18 件  所要 4.1秒

@@ -69,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File C:\tools\Remove-OldFile.ps1 -Path D:\lo
 一覧だけのとき：
 
 ```
-古いファイルの整理 (Remove-OldFile 1.0.0)
+古いファイルの整理 (Remove-OldFile 1.0.1)
 対象: D:\logs
 2026-11-18 10:00:00   SERVER01（管理者: はい）
 条件: 作成・最終更新とも 90 日以上前（2026-08-20 10:00 より前）のファイル  名前: *.log

@@ -130,7 +130,7 @@ powershell -ExecutionPolicy Bypass -File .\Measure-Performance.ps1 -ConfigFile .
 ### 記録している間
 
 ```
-性能の記録 (Measure-Performance 1.0.0)
+性能の記録 (Measure-Performance 1.0.1)
 対象: SERVER01（管理者: はい）  Windows Server 2022 Standard   2026-11-24 14:05:12
 CPU: Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz（論理プロセッサ 20）   メモリ 64.0 GB
 ディスク: C:, D:   ネットワーク: Ethernet0（1 Gbps）

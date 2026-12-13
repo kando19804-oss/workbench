@@ -69,7 +69,7 @@
     IIS の接続数も一緒に記録します。
 
 .NOTES
-    Measure-Performance 1.0.0
+    Measure-Performance 1.0.1
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -113,7 +113,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion  = '1.0.0'
+$ScriptVersion  = '1.0.1'
 $ToolName       = 'Measure-Performance'
 $ToolTitle      = '性能の記録'
 $MaxCsvRows     = 1000000   # 1 つの CSV に書く行の上限（Excel で開ける行数は 1,048,576 行）
@@ -197,9 +197,10 @@ function ConvertTo-LongPath([string]$FullPath) {
 }
 
 # 表示・保存用に \\?\ を外す
+# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
 function ConvertTo-DisplayPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
     return $FullPath
 }
 
@@ -1603,7 +1604,8 @@ function New-CsvFile([string]$Key, [string]$BaseName, [string[]]$Columns) {
 if (-not $NoSave) {
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
-        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）
+        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((ConvertTo-DisplayPath $baseDir))
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant 'Performance_{0}_{1:yyyyMMdd_HHmmss}' $machineName $startTime

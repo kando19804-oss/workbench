@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File .\Get-RebootHistory.ps1 -Path D:\collec
 ## 画面の表示例
 
 ```
-再起動の履歴 (Get-RebootHistory 1.0.1)
+再起動の履歴 (Get-RebootHistory 1.0.2)
 対象: SERVER01   System ログ: 2026-08-02 10:15 から残っています
 期間: すべて（System ログに残っている記録）
 今の起動: 2026-11-15 03:12（稼働 2日 17:48:10）

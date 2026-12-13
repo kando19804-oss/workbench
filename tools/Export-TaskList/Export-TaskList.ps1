@@ -50,7 +50,7 @@
     \集計 フォルダの下のタスクの一覧だけを保存します。
 
 .NOTES
-    Export-TaskList 1.0.2
+    Export-TaskList 1.0.3
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -80,7 +80,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.2'
+$ScriptVersion = '1.0.3'
 $ScreenRows    = 200      # 画面に表示するタスクの件数（保存するときだけ。超えた分はファイルを見てもらう）
 $ProgressMs    = 250      # 進捗表示の間隔（ミリ秒）
 $TaskColumns   = 'フォルダ', 'タスク名', '状態', '実行ユーザー', '実行の条件', '最上位の特権', 'トリガー', '操作', '作業フォルダ',
@@ -115,6 +115,14 @@ function ConvertTo-LongPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\')) { return $FullPath }
     if ($FullPath.StartsWith('\\')) { return '\\?\UNC\' + $FullPath.Substring(2) }
     return '\\?\' + $FullPath
+}
+
+# 表示・保存用に \\?\ を外す
+# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
+function ConvertTo-DisplayPath([string]$FullPath) {
+    if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
+    return $FullPath
 }
 
 # 日付や数値の区切り文字が、OS の地域設定によって変わらないようにする
@@ -449,7 +457,8 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
-        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）
+        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((ConvertTo-DisplayPath $baseDir))
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant 'TaskList_{0}_{1:yyyyMMdd_HHmmss}' $machineName $startTime

@@ -69,7 +69,7 @@
     365 日より古いファイルを、確認してから E:\archive\logs へ移します（フォルダの構成はそのまま）。
 
 .NOTES
-    Remove-OldFile 1.0.0
+    Remove-OldFile 1.0.1
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -115,7 +115,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion  = '1.0.0'
+$ScriptVersion  = '1.0.1'
 $ToolTitle      = '古いファイルの整理'
 $FolderRows     = 20        # 画面に表示するフォルダの数（保存するときだけ。超えた分はファイルを見てもらう）
 $FailRows       = 20        # 画面に表示する、削除できなかったファイルの数
@@ -168,9 +168,10 @@ function ConvertTo-LongPath([string]$FullPath) {
 }
 
 # 表示・保存用に \\?\ を外す
+# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
 function ConvertTo-DisplayPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
     return $FullPath
 }
 
@@ -351,7 +352,8 @@ function Expand-PathText([string]$Text) {
 
 # 共有フォルダやネットワークドライブを開けないときの案内。管理者として実行しているときは、そのことも添える
 function Get-NetworkHint([string]$FullPath) {
-    $isNetwork = $FullPath.StartsWith('\\')
+    # \\?\ で始まるのは \\?\Volume{…}\ のようなこの PC のボリューム（\\?\UNC\ は、ここに来る前に \\server\share の形にしている）
+    $isNetwork = $FullPath.StartsWith('\\') -and -not $FullPath.StartsWith('\\?\')
     if (-not $isNetwork -and $FullPath -match '^[A-Za-z]:') {
         try { $isNetwork = ([IO.DriveInfo]::new($FullPath.Substring(0, 2))).DriveType -eq 'Network' } catch { }
         # 管理者として実行していると、通常のユーザーで割り当てたネットワークドライブはドライブごと見えない
@@ -950,7 +952,8 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
-        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）
+        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((ConvertTo-DisplayPath $baseDir))
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant '{0}{1}_{2:yyyyMMdd_HHmmss}' $OutputPrefix $machineName $startTime

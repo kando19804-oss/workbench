@@ -64,7 +64,7 @@
     5 秒ごとに確かめ続け、判定が変わったときだけ表示します。Ctrl+C で止めます。
 
 .NOTES
-    Test-Connectivity 1.0.2
+    Test-Connectivity 1.0.3
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -101,7 +101,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.2'
+$ScriptVersion = '1.0.3'
 $BatchSize     = 50    # 同時に確かめる対象の数（相手やネットワークに負荷をかけすぎないため）
 $PollMs        = 10    # 非同期の処理が終わったかを見回る間隔（ミリ秒）
 $SioTcpInitialRto = 0x98000011   # SIO_TCP_INITIAL_RTO（SYN を送り直す回数を、このツールの接続だけ変える。Windows 8 / Server 2012 から）
@@ -135,6 +135,14 @@ function ConvertTo-LongPath([string]$FullPath) {
     if ($FullPath.StartsWith('\\?\')) { return $FullPath }
     if ($FullPath.StartsWith('\\')) { return '\\?\UNC\' + $FullPath.Substring(2) }
     return '\\?\' + $FullPath
+}
+
+# 表示・保存用に \\?\ を外す
+# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
+function ConvertTo-DisplayPath([string]$FullPath) {
+    if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
+    return $FullPath
 }
 
 # 日付や数値の区切り文字が、OS の地域設定によって変わらないようにする
@@ -277,11 +285,12 @@ function Resolve-StartPath([string]$Text) {
     return $Text
 }
 
-# 相対パスを、PowerShell の現在の場所を基準にしたフルパスにする（ファイルがなくてもよい）
+# 相対パスを、PowerShell の現在の場所を基準にしたフルパスにする（ファイルがなくてもよい）。
+# \\?\ 付きの指定は、表示のために外す（読み書きは ConvertTo-LongPath で付け直す）
 function Get-FullPath([string]$Text) {
-    $full = $Text
+    $full = ConvertTo-DisplayPath $Text
     try {
-        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Text)
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
         $full = [IO.Path]::GetFullPath($full)
     } catch { }
     return $full
@@ -898,7 +907,8 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outputText) { $outputText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
-        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）
+        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((ConvertTo-DisplayPath $baseDir))
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（1 つの名前が長すぎるときなど、例外になるときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant 'Connectivity_{0}_{1:yyyyMMdd_HHmmss}' $machineName $startTime
