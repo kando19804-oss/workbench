@@ -465,7 +465,14 @@ function global:Get-CimInstance {
             }
         }
         'Win32_PhysicalMemory' {
-            if (-not $server) {
+            if ($env:FAKE_MEMORY -eq 'novalue') {
+                # 値がないことを表す文字（Hyper-V の仮想マシンの型番の None など）。大文字と小文字は区別しない。一部が一致するだけの値は書く
+                New-Fake @{ DeviceLocator = 'M0'; BankLabel = 'B0'; Capacity = [uint64]4294967296; Speed = 0; ConfiguredClockSpeed = 0; Manufacturer = 'Microsoft Corporation'; PartNumber = 'None  ' }
+                New-Fake @{ DeviceLocator = 'M1'; BankLabel = 'B1'; Capacity = [uint64]4294967296; Speed = 3200; ConfiguredClockSpeed = 3200; Manufacturer = 'NOT SPECIFIED'; PartNumber = 'to be filled by o.e.m.' }
+                New-Fake @{ DeviceLocator = 'M2'; BankLabel = 'B2'; Capacity = [uint64]4294967296; Speed = 3200; ConfiguredClockSpeed = 3200; Manufacturer = 'unknown'; PartNumber = 'CT8G' }
+                New-Fake @{ DeviceLocator = 'M3'; BankLabel = 'B3'; Capacity = [uint64]4294967296; Speed = 3200; ConfiguredClockSpeed = 3200; Manufacturer = 'Samsung'; PartNumber = 'UNDEFINED' }
+                New-Fake @{ DeviceLocator = 'M4'; BankLabel = 'B4'; Capacity = [uint64]4294967296; Speed = 3200; ConfiguredClockSpeed = 3200; Manufacturer = 'None Corp'; PartNumber = 'Unknown-1' }
+            } elseif (-not $server) {
                 New-Fake @{ DeviceLocator = 'DIMM0'; BankLabel = 'BANK 0'; Capacity = [uint64]8589934592; Speed = 3200; ConfiguredClockSpeed = 3200; Manufacturer = 'Crucial'; PartNumber = 'CT8G  ' }
                 New-Fake @{ DeviceLocator = 'DIMM1'; BankLabel = 'BANK 1'; Capacity = [uint64]8589934592; Speed = 3200; ConfiguredClockSpeed = 3200; Manufacturer = 'Crucial'; PartNumber = 'CT8G' }
                 New-Fake @{ DeviceLocator = 'DIMM1'; BankLabel = 'BANK 2'; Capacity = [uint64]4294967296; Speed = 2666; ConfiguredClockSpeed = 0; Manufacturer = ''; PartNumber = '' }
@@ -716,6 +723,13 @@ exit $LASTEXITCODE
     Assert-Equal 'a: BIOS のバージョン 2212 は ="..."' (Test-Contains $rawParams '"BIOS のバージョン","=""2212"""') 'True'
     Assert-Equal 'a: ソケット数は ="..."' (Test-Contains $rawParams '"ソケット数","=""2"""') 'True'
     Assert-Equal 'a: 文字の値は ="..." にしない' (Test-Contains $rawParams '"メーカー","FakeMaker"') 'True'
+
+    Write-Section '1.1.1: メモリのメーカーと型番の、値がないことを表す文字（偽の環境）'
+    # 1.1.0 は、Hyper-V の仮想マシンの型番の None を、そのまま「Microsoft Corporation None」と書いていた
+    $mem = Invoke-Fake @{} 'a' @{ FAKE_MEMORY = 'novalue' }
+    Assert-Equal 'メモリ: 終了コード' $mem.Code '0'
+    Assert-Equal 'メモリ: None・Unknown・Not Specified・Undefined・To Be Filled By O.E.M. は書かない（大文字と小文字は区別しない）' ((@('M0', 'M1', 'M2', 'M3') | ForEach-Object { Get-Param $mem 'メモリ' "スロット $_" }) -join ' / ') '4.0 GB、Microsoft Corporation / 4.0 GB、3,200 MHz / 4.0 GB、3,200 MHz、CT8G / 4.0 GB、3,200 MHz、Samsung'
+    Assert-Equal 'メモリ: 一部が一致するだけの値は書く' (Get-Param $mem 'メモリ' 'スロット M4') '4.0 GB、3,200 MHz、None Corp Unknown-1'
 
     Write-Section '一覧（偽の環境）'
     $disks = @(Read-Result $a 'disks.csv')
@@ -1393,17 +1407,17 @@ exit $LASTEXITCODE
     Assert-Equal '8 台: 見出しの違う一覧を skipped.csv に残す' ((@(Read-Result $g 'skipped.csv') | ForEach-Object { '{0}|{1}|{2}|{3}' -f (Get-Clean $_.'ホスト名'), $_.'理由', $_.'項目', (Get-Clean $_.'詳細') }) -join ' / ') 'SERVER08|読めない|サービス|services.csv の見出しが違います。「スタートアップ」の列がありません'
     Assert-Equal '8 台: 画面の注意（全員管理者なので、管理者の注意は出さない）' ('{0}/{1}' -f (Test-Contains $g.Summary '※ 取れなかった項目が 1 件あります（skipped.csv を確認してください）'), (Test-Contains $g.Summary '※ 管理者でなく')) 'True/False'
 
-    # 前の版（1.0.0 と 1.0.1）で保存した結果も読む。git から前の版を取り出し、同じ偽の環境で集めて並べる（同じ環境なので、違いは出ない）
+    # 前の版（1.0.0・1.0.1・1.1.0）で保存した結果も読む。git から前の版を取り出し、同じ偽の環境で集めて並べる（同じ環境なので、違いは出ない）
     Write-Section '前の版の結果（-Merge）'
     $versionFiles = [ordered]@{}
     if (Get-Command git -ErrorAction SilentlyContinue) {
-        foreach ($version in '1.0.0', '1.0.1') {
+        foreach ($version in '1.0.0', '1.0.1', '1.1.0') {
             $file = Join-Path $workRoot "v$version.ps1"
             & cmd.exe /c ('git -C "{0}" show "Get-ServerInventory-v{1}:tools/Get-ServerInventory/Get-ServerInventory.ps1" > "{2}" 2> nul' -f $repoRoot, $version, $file)
             if ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($file) -and (Get-Item -LiteralPath $file).Length -gt 0) { $versionFiles[$version] = $file }
         }
     }
-    if ($versionFiles.Count -eq 2) {
+    if ($versionFiles.Count -eq 3) {
         $verDir = Join-Path $mergeRoot 'versions'
         [void](New-InventoryCopy $a.Dir "$verDir\new" 'NEW110' 'new110.corp' '2026-12-10 10:00:00')
         foreach ($version in $versionFiles.Keys) {
@@ -1412,9 +1426,22 @@ exit $LASTEXITCODE
             [void](New-InventoryCopy $oldRun.Dir ("$verDir\v$version") ('OLD' + $version.Replace('.', '')) ('old{0}.corp' -f $version.Replace('.', '')) '2026-12-10 10:00:00' 'はい' '')
         }
         $verRun = Invoke-Merge $verDir
-        Assert-Equal '前の版の結果: 版' ('{0}/{1}' -f $verRun.Code, (@(Read-Result $verRun 'servers.csv' | ForEach-Object { '{0}={1}' -f $_.'ホスト名', (Get-Clean $_.'版') }) -join ',')) '0/NEW110=1.1.0,OLD100=1.0.0,OLD101=1.0.1'
+        Assert-Equal '前の版の結果: 版' ('{0}/{1}' -f $verRun.Code, (@(Read-Result $verRun 'servers.csv' | ForEach-Object { '{0}={1}' -f $_.'ホスト名', (Get-Clean $_.'版') }) -join ',')) '0/NEW110=1.1.0,OLD100=1.0.0,OLD101=1.0.1,OLD110=1.1.0'
         Assert-Equal '前の版の結果: 違う項目はない' (Get-LinesAt $verRun.Lines '■ サーバーによって違う項目' 2) '■ サーバーによって違う項目 /     （ありません）'
-        Assert-Equal '前の版の結果: 違いのある行はない' (Get-ListTable $verRun.Lines) 'ディスク=6/-;ボリューム=15/-;ネットワーク=9/-;静的ルート=6/-;役割と機能=2/0;インストール済みソフト=2/0;更新プログラム=4/0;サービス=4/0;ローカルユーザー=2/0;ローカルグループ=2/0;共有フォルダ=6/0'
+        Assert-Equal '前の版の結果: 違いのある行はない' (Get-ListTable $verRun.Lines) 'ディスク=8/-;ボリューム=20/-;ネットワーク=12/-;静的ルート=8/-;役割と機能=2/0;インストール済みソフト=2/0;更新プログラム=4/0;サービス=4/0;ローカルユーザー=2/0;ローカルグループ=2/0;共有フォルダ=6/0'
+
+        # 1.1.0 は、メモリのメーカーと型番に、値がないことを表す文字（None など）を書いていた。1.1.1 の結果と並べると、そのスロットが「違い」に出る
+        $memDir = Join-Path $mergeRoot 'memory'
+        $memOld = Invoke-Fake @{} 'a' @{ FAKE_MEMORY = 'novalue' } (New-PatchedTool 'v1.1.0-memory' $fakePairs $versionFiles['1.1.0'])
+        $memNew = Invoke-Fake @{} 'a' @{ FAKE_MEMORY = 'novalue' }
+        [void](New-InventoryCopy $memOld.Dir "$memDir\old" 'MEM110' 'mem110.corp' '2026-12-10 10:00:00' 'はい' '')
+        [void](New-InventoryCopy $memNew.Dir "$memDir\new" 'MEM111' 'mem111.corp' '2026-12-10 10:00:00' 'はい' '')
+        $memRun = Invoke-Merge $memDir
+        # M4（一部が一致するだけ）は、どちらの版でも同じなので出ない
+        Assert-Equal '1.1.0 と並べる: 値がないことを表す文字の分が違いに出る' ('{0}/{1}' -f $memRun.Code, (Get-LinesAt $memRun.Lines '■ サーバーによって違う項目' 14)) ('0/■ サーバーによって違う項目 /  メモリ / スロット M0 /    MEM110  4.0 GB、Microsoft Corporation None /    MEM111  4.0 GB、Microsoft Corporation' +
+            ' /  メモリ / スロット M1 /    MEM110  4.0 GB、3,200 MHz、NOT SPECIFIED to be filled by o.e.m. /    MEM111  4.0 GB、3,200 MHz' +
+            ' /  メモリ / スロット M2 /    MEM110  4.0 GB、3,200 MHz、unknown CT8G /    MEM111  4.0 GB、3,200 MHz、CT8G' +
+            ' /  メモリ / スロット M3 /    MEM110  4.0 GB、3,200 MHz、Samsung UNDEFINED /    MEM111  4.0 GB、3,200 MHz、Samsung / ')
     } else {
         Write-Skip '前の版の結果' 'git か、前の版のタグがないため'
     }
