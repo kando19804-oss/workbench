@@ -599,7 +599,6 @@ try {
         }
         # 戻した控えは、戻した（戻そうとした）ものだけ。控えは、戻す前のファイル（置き換えた後のファイル）
         $usedOk = @($rx.Rows | Where-Object {
-            $rel = $_.'ショートカット'.Substring($repl.Length + 1)
             $expectUsed = ($_.'結果' -eq '戻した' -or $_.'結果' -eq '失敗')
             ([bool]$_.'戻した控え' -ne $expectUsed) -or ($expectUsed -and -not $_.'戻した控え'.StartsWith("$forceDir\backup\"))
         }).Count
@@ -761,7 +760,8 @@ try {
         Assert-Equal '戻す準備: 引数は空白で始まり、255 文字を超える' ('{0}/{1}' -f (Read-Link "$r1\r-space.lnk").Arguments.StartsWith(' -x '), ((Read-Link "$r1\r-space.lnk").Arguments.Length -gt 255)) 'True/True'
         $rep1 = Invoke-Tool 'rst1-replace' @('-Path', $r1, '-From', '127.0.0.1', '-To', 'localhost', '-Force')
         $res1 = Invoke-Tool 'rst1-restore' @('-Restore', $rep1.Dir, '-Force')
-        Assert-Equal '名前に .. を含むもの・空白で始まる長い引数も戻せる' ('{0}/{1}/{2}/{3}' -f $rep1.Code, $res1.Code, (Get-ResultList (Read-Restored $res1.Dir).Rows), (Get-ChangedNames $r1Before (Get-LinkHashes $r1))) '0/0/r..dots.lnk=戻した,r-a.lnk=戻した,r-b.lnk=戻した,r-c.lnk=戻した,r-space.lnk=戻した/'
+        # 並びは文字の番号の順（- は 0x2D、. は 0x2E なので、r-space の後ろに r..dots）
+        Assert-Equal '名前に .. を含むもの・空白で始まる長い引数も戻せる' ('{0}/{1}/{2}/{3}' -f $rep1.Code, $res1.Code, (Get-ResultList (Read-Restored $res1.Dir).Rows), (Get-ChangedNames $r1Before (Get-LinkHashes $r1))) '0/0/r-a.lnk=戻した,r-b.lnk=戻した,r-c.lnk=戻した,r-space.lnk=戻した,r..dots.lnk=戻した/'
 
         # 確認で N
         $r2 = New-Rst 'rst2'
@@ -786,7 +786,7 @@ try {
         $rx = Read-Restored $run.Dir
         $notes = @{}
         foreach ($row in $rx.Rows) { $notes[(Split-Path -Leaf $row.'ショートカット')] = $row.'備考' }
-        Assert-Equal '戻せないもの: 結果と終了コード' ('{0}/{1}' -f $run.Code, (Get-ResultList $rx.Rows)) '1/r..dots.lnk=戻せない,r-a.lnk=戻せない,r-b.lnk=戻せない,r-c.lnk=戻せない,r-space.lnk=戻した'
+        Assert-Equal '戻せないもの: 結果と終了コード' ('{0}/{1}' -f $run.Code, (Get-ResultList $rx.Rows)) '1/r-a.lnk=戻せない,r-b.lnk=戻せない,r-c.lnk=戻せない,r-space.lnk=戻した,r..dots.lnk=戻せない'
         Assert-Equal '戻せないもの: 理由' ('{0}|{1}|{2}|{3}' -f $notes['r-a.lnk'], $notes['r-b.lnk'], $notes['r-c.lnk'], $notes['r..dots.lnk']) ('ショートカットが見つかりません（消されたか、名前や場所が変わりました）|控えの中身が、置き換える前の値（shortcuts.csv）と合いません（リンク先）|控えが見つかりません: {0}|読み取り専用のファイルです' -f $r2Backups['r-c.lnk'])
         Assert-Equal '戻せないもの: 件数の行' ($rx.Text.Contains("`n戻すショートカット 1 件`n戻せないショートカット 4 件（ショートカットがない 1 件・控えの中身が違う 1 件・控えがない 1 件・読み取り専用 1 件）`n")) 'True'
         Assert-Equal '戻せないもの: 予定の表に理由を付ける' ('{0}/{1}' -f $rx.Text.Contains('戻せない（控えの中身が違う）'), $rx.Text.Contains('戻せない（読み取り専用）')) 'True/True'
@@ -811,24 +811,30 @@ try {
         $i = [array]::IndexOf([string[]]$run.Lines, '中断しました。結果は保存していません。')
         Assert-Equal '確認を待つ間の Ctrl+C: 改行してから「中断しました」・保存しない・戻さない・終了コード 0' ('{0}/{1}/{2}/{3}' -f $(if ($i -gt 0) { $run.Lines[$i - 1] -eq '' } else { "(行がない: $i)" }), ($null -eq $run.Dir), (Get-ChangedNames $r3After (Get-LinkHashes $r3)), $run.Code) 'True/True//0'
 
-        # 1.0.2 で置き換えた結果も戻せる（git から 1.0.2 を取り出せるときだけ）。1.0.2 の CSV は、255 文字を超えて空白で始まる値を
-        # そのまま書くため、元の値を読み取れず「戻せない（控えの中身が違う）」になる（README に書いたとおり）
+        # 1.0.2 で置き換えた結果も戻せる。1.0.2 は git から取り出す。git がない PC（テストの VM など）では、テストのフォルダに
+        # 置いた 1.0.2 のコピー（Update-ShortcutTarget-v1.0.2.ps1。コミットしない）を使う。どちらもなければ飛ばす。
+        # 1.0.2 の CSV は、255 文字を超えて空白で始まる値をそのまま書くため、元の値を読み取れず「戻せない（控えの中身が違う）」になる（README に書いたとおり）
         $oldTool = Join-Path $workRoot 'v102\Update-ShortcutTarget.ps1'
         [void][IO.Directory]::CreateDirectory((Split-Path $oldTool))
-        $gitOk = $false
+        $oldOk = $false
         if (Get-Command git -ErrorAction SilentlyContinue) {
             $null = & cmd.exe /d /c ('git -C "{0}" show "Update-ShortcutTarget-v1.0.2:tools/Update-ShortcutTarget/Update-ShortcutTarget.ps1" > "{1}" 2> nul' -f (Join-Path $PSScriptRoot '..'), $oldTool)
-            $gitOk = $LASTEXITCODE -eq 0 -and [IO.File]::Exists($oldTool) -and (Get-Item -LiteralPath $oldTool).Length -gt 0
+            $oldOk = $LASTEXITCODE -eq 0 -and [IO.File]::Exists($oldTool) -and (Get-Item -LiteralPath $oldTool).Length -gt 0
         }
-        if ($gitOk) {
+        $oldCopy = Join-Path $PSScriptRoot 'Update-ShortcutTarget-v1.0.2.ps1'
+        if (-not $oldOk -and [IO.File]::Exists($oldCopy)) {
+            [IO.File]::Copy($oldCopy, $oldTool, $true)
+            $oldOk = $true
+        }
+        if ($oldOk) {
             $r4 = New-Rst 'rst4'
             $r4Before = Get-LinkHashes $r4
             $rep4 = Invoke-Tool 'rst4-replace-102' @('-Path', $r4, '-From', '127.0.0.1', '-To', 'localhost', '-Force') -ToolPath $oldTool
             $res4 = Invoke-Tool 'rst4-restore' @('-Restore', $rep4.Dir, '-Force')
             $rx = Read-Restored $res4.Dir
-            Assert-Equal '1.0.2 で置き換えた結果を戻す' ('{0}/{1}/{2}/{3}' -f (Get-FirstLine $rep4.Dir 'summary.txt'), (Get-ResultList $rx.Rows), (Get-ChangedNames $r4Before (Get-LinkHashes $r4) @('r-a.lnk', 'r-b.lnk', 'r-c.lnk', 'r..dots.lnk')), (@($rx.Rows | Where-Object { $_.'ショートカット' -like '*r-space.lnk' } | ForEach-Object { $_.'備考' }) -join '')) 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.2)/r..dots.lnk=戻した,r-a.lnk=戻した,r-b.lnk=戻した,r-c.lnk=戻した,r-space.lnk=戻せない//控えの中身が、置き換える前の値（shortcuts.csv）と合いません（引数）'
+            Assert-Equal '1.0.2 で置き換えた結果を戻す' ('{0}/{1}/{2}/{3}' -f (Get-FirstLine $rep4.Dir 'summary.txt'), (Get-ResultList $rx.Rows), (Get-ChangedNames $r4Before (Get-LinkHashes $r4) @('r-a.lnk', 'r-b.lnk', 'r-c.lnk', 'r..dots.lnk')), (@($rx.Rows | Where-Object { $_.'ショートカット' -like '*r-space.lnk' } | ForEach-Object { $_.'備考' }) -join '')) 'ショートカットのリンク先置き換え (Update-ShortcutTarget 1.0.2)/r-a.lnk=戻した,r-b.lnk=戻した,r-c.lnk=戻した,r-space.lnk=戻せない,r..dots.lnk=戻した//控えの中身が、置き換える前の値（shortcuts.csv）と合いません（引数）'
         } else {
-            Write-Skip '1.0.2 で置き換えた結果を戻す' 'git か、1.0.2 のタグがないため'
+            Write-Skip '1.0.2 で置き換えた結果を戻す' 'git か 1.0.2 のタグがなく、テストのフォルダに Update-ShortcutTarget-v1.0.2.ps1 も置いていないため'
         }
 
         Write-Section '元に戻す: 止まるとき'
