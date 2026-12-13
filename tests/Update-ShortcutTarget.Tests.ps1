@@ -1115,6 +1115,47 @@ try {
         Write-Skip '地域設定' 'fi-FI に切り替えられなかったため'
     }
 
+    Write-Section '1.1.1: 大文字と小文字だけが違うサーバーの名前'
+    # WScript.Shell は、サーバーと共有名に小文字が 1 つもないと書き直して返す（\\LOCALHOST\C$ → \\Localhost\c$）。.url は書かれたとおりに読むので、
+    # 同じサーバーが別のサーバーのように数えられていた。件数の多い書き方（同じ数なら文字の番号の順で先のもの）にそろえる。リンク先・引数の列は読んだまま
+    $caseRoot = Join-Path $workRoot 'case'
+    $caseRel  = Join-Path $workRoot 'data\dept'
+    $caseRel  = $caseRel.Substring(3)
+    $caseUpper = '\\LOCALHOST\C$\' + $caseRel
+    function New-CaseUrl([string]$File, [string]$Server) {
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $File))
+        [IO.File]::WriteAllText($File, ("[InternetShortcut]`r`nURL=file://{0}/C$/{1}`r`n" -f $Server, $caseRel.Replace('\', '/')), [Text.Encoding]::ASCII)
+    }
+    # .lnk 2 件（WScript.Shell が書き直す）と .url 1 件（LOCALHOST）
+    New-Link "$caseRoot\lnk\c1.lnk" $caseUpper
+    New-Link "$caseRoot\lnk\c2.lnk" "$caseUpper\report.xlsx"
+    New-CaseUrl "$caseRoot\lnk\c3.url" 'LOCALHOST'
+    $caseLnkTarget = $wsh.CreateShortcut("$caseRoot\lnk\c1.lnk").TargetPath
+    $caseSpell = $caseLnkTarget.Substring(2, $caseLnkTarget.IndexOf('\', 2) - 2)
+    $run = Invoke-Tool 'case-lnk' @('-Path', "$caseRoot\lnk")
+    $x = Read-Result $run.Dir
+    $summary = $x.Lines -join "`n"
+    Assert-Equal '.lnk 2 件と .url 1 件: 件数の多い書き方（WScript.Shell が返す形）にそろえる' ('{0}/{1}/{2}' -f $run.Code, [regex]::IsMatch($summary, ('■ サーバーごとの件数\n サーバー\s+件数\n {0}\s+3\n\n' -f [regex]::Escape($caseSpell))), (Join-Sorted ($x.Shortcuts | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.'ショートカット'), $_.'サーバー' }))) ('0/True/c1.lnk={0},c2.lnk={0},c3.url={0}' -f $caseSpell)
+    Assert-Equal '.lnk 2 件と .url 1 件: 一覧のサーバーの列もそろえる' ([regex]::Matches($summary, ('\n {0}\s+(\\\\|file://)' -f [regex]::Escape($caseSpell))).Count) 3
+    Assert-Equal '.lnk 2 件と .url 1 件: リンク先の列は読んだまま' ('{0}|{1}' -f (Get-Row $x.Shortcuts "$caseRoot\lnk" 'c1.lnk' 'リンク先'), (Get-Row $x.Shortcuts "$caseRoot\lnk" 'c3.url' 'リンク先')) ('{0}|file://LOCALHOST/C$/{1}' -f $caseLnkTarget, $caseRel.Replace('\', '/'))
+    # 同じ数なら、文字の番号の順で先のもの（大文字が先）
+    New-CaseUrl "$caseRoot\tie\t1.url" 'Localhost'
+    New-CaseUrl "$caseRoot\tie\t2.url" 'LOCALHOST'
+    $run = Invoke-Tool 'case-tie' @('-Path', "$caseRoot\tie")
+    $x = Read-Result $run.Dir
+    $summary = $x.Lines -join "`n"
+    Assert-Equal '同じ数: 文字の番号の順で先の書き方にそろえる' ('{0}/{1}/{2}' -f $run.Code, [regex]::IsMatch($summary, '■ サーバーごとの件数\n サーバー\s+件数\n LOCALHOST\s+2\n\n'), (Join-Sorted ($x.Shortcuts | ForEach-Object { '{0}={1}' -f (Split-Path -Leaf $_.'ショートカット'), $_.'サーバー' }))) '0/True/t1.url=LOCALHOST,t2.url=LOCALHOST'
+    Assert-Equal '同じ数: リンク先の列は読んだまま' (Get-Row $x.Shortcuts "$caseRoot\tie" 't1.url' 'リンク先') ('file://Localhost/C$/{0}' -f $caseRel.Replace('\', '/'))
+    # 2 つのサーバーを指すもの（リンク先は 127.0.0.1、引数に LOCALHOST）。引数の LOCALHOST は、.url 2 件の localhost にそろえる
+    New-Link "$caseRoot\two\w1.lnk" ('\\127.0.0.1\C$\' + $caseRel) @{ Arguments = "`"$caseUpper\report.xlsx`"" }
+    New-CaseUrl "$caseRoot\two\w2.url" 'localhost'
+    New-CaseUrl "$caseRoot\two\w3.url" 'localhost'
+    $run = Invoke-Tool 'case-two' @('-Path', "$caseRoot\two")
+    $x = Read-Result $run.Dir
+    $summary = $x.Lines -join "`n"
+    Assert-Equal '2 つのサーバーを指すもの: 件数とサーバーの列' ('{0}/{1}/{2}' -f $run.Code, [regex]::IsMatch($summary, '■ サーバーごとの件数\n サーバー\s+件数\n localhost\s+3\n 127\.0\.0\.1\s+1\n\n'), (Get-Row $x.Shortcuts "$caseRoot\two" 'w1.lnk' 'サーバー')) '0/True/127.0.0.1, localhost'
+    Assert-Equal '2 つのサーバーを指すもの: 引数の列は読んだまま' (Get-Row $x.Shortcuts "$caseRoot\two" 'w1.lnk' '引数') "`"$caseUpper\report.xlsx`""
+
     Write-Section 'レビューで見つかった問題の再発防止'
     # 1. コメント・作業フォルダが 261 文字以上のもの（long-comment・long-wd）と、@ で始まるコメント（k-indirect）は、上の棚卸しと置き換えで確かめている
     # 2. 控えの名前と、README の方法で戻せること（「元に戻す」）
