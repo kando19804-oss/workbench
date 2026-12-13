@@ -72,7 +72,7 @@
     置き換えたときの結果のフォルダを指定して、そのときに置き換えたショートカットを元に戻します（確認してから戻します）。
 
 .NOTES
-    Update-ShortcutTarget 1.1.0
+    Update-ShortcutTarget 1.1.1
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -114,7 +114,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion  = '1.1.0'
+$ScriptVersion  = '1.1.1'
 $ToolTitle      = 'ショートカットのリンク先置き換え'
 $ScreenRows     = 200       # 画面に表示するショートカットの件数（保存するときだけ。超えた分はファイルを見てもらう）
 $ProgressMs     = 250       # 進捗表示の間隔（ミリ秒）
@@ -376,7 +376,8 @@ function Expand-PathText([string]$Text) {
 
 # 共有フォルダやネットワークドライブを開けないときの案内。管理者として実行しているときは、そのことも添える
 function Get-NetworkHint([string]$FullPath) {
-    $isNetwork = $FullPath.StartsWith('\\')
+    # \\?\ で始まるのは \\?\Volume{…}\ のようなこの PC のボリューム（\\?\UNC\ は、ここに来る前に \\server\share の形にしている）
+    $isNetwork = $FullPath.StartsWith('\\') -and -not $FullPath.StartsWith('\\?\')
     if (-not $isNetwork -and $FullPath -match '^[A-Za-z]:') {
         try { $isNetwork = (New-Object IO.DriveInfo ($FullPath.Substring(0, 2))).DriveType -eq 'Network' } catch { }
         # 管理者として実行していると、通常のユーザーで割り当てたネットワークドライブはドライブごと見えない
@@ -2147,6 +2148,27 @@ try {
 
     $scanElapsed = $sw.Elapsed
     Write-Progress -Activity $ToolTitle -Completed
+
+    # 大文字と小文字だけが違うサーバーの書き方を、件数の多いもの（同じ数なら文字の番号の順で先のもの）にそろえる。
+    # WScript.Shell は全部大文字の部分を書き直して返す（\\FS01\DATA → \\Fs01\data）ため、.lnk と .url で書き方が混ざる
+    $spellCounts = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+    foreach ($entry in $items) {
+        foreach ($name in $entry.Servers) { if ($spellCounts.ContainsKey($name)) { $spellCounts[$name]++ } else { $spellCounts[$name] = 1 } }
+    }
+    $spelling = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($pair in $spellCounts.GetEnumerator()) {
+        if (-not $spelling.ContainsKey($pair.Key)) { $spelling[$pair.Key] = $pair.Key; continue }
+        $current = $spelling[$pair.Key]
+        if ($pair.Value -gt $spellCounts[$current] -or ($pair.Value -eq $spellCounts[$current] -and [string]::CompareOrdinal($pair.Key, $current) -lt 0)) { $spelling[$pair.Key] = $pair.Key }
+    }
+    foreach ($entry in $items) {
+        $changed = $false
+        for ($i = 0; $i -lt $entry.Servers.Count; $i++) {
+            $name = $spelling[$entry.Servers[$i]]
+            if (-not [string]::Equals($name, $entry.Servers[$i], [StringComparison]::Ordinal)) { $entry.Servers[$i] = $name; $changed = $true }
+        }
+        if ($changed) { $entry.ServerText = $entry.Servers -join ', '; $entry.FirstServer = $entry.Servers[0] }
+    }
 
     # 並べる。棚卸しと -From だけのときはサーバー・パスの順、置き換えるときは予定・パスの順
     $itemArray = $items.ToArray()
