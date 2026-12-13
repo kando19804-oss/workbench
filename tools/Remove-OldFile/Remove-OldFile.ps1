@@ -167,11 +167,31 @@ function ConvertTo-LongPath([string]$FullPath) {
     return '\\?\' + $FullPath
 }
 
-# 表示・保存用に \\?\ を外す
-# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
+# 表示・保存用に \\?\ を外す。\\?\Volume{…}\ は、ドライブ文字（かマウント先のフォルダ）のあるボリュームなら、その形にする
+# （ないボリュームは \\?\ を外さない。外すと相対パスとして扱われるため。調べた結果は覚えておき、ボリュームごとに 1 回だけ問い合わせる）
+$VolumeMountNames = @{}
 function ConvertTo-DisplayPath([string]$FullPath) {
-    if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $FullPath.Substring(8) }
     if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\Volume{', [StringComparison]::OrdinalIgnoreCase)) {
+        $volumeEnd = $FullPath.IndexOf('}')
+        $volumeRest = if ($volumeEnd -gt 0) { $FullPath.Substring($volumeEnd + 1) } else { 'x' }
+        if ($volumeRest -eq '' -or $volumeRest.StartsWith('\')) {
+            $volumeKey = $FullPath.Substring(0, $volumeEnd + 1)
+            # \\?\Volume{…} だけ（最後の \ なし）は、ボリュームそのもの（デバイス）を指すため、ルートにする
+            if ($volumeRest -eq '') { $volumeRest = '\' }
+            if (-not $script:VolumeMountNames.ContainsKey($volumeKey)) {
+                $mountName = ''
+                try {
+                    $volumeInfo = @(Get-CimInstance -ClassName Win32_Volume -Filter ("DeviceID='{0}\\'" -f $volumeKey.Replace('\', '\\')) -ErrorAction Stop)
+                    if ($volumeInfo.Count -eq 1 -and $volumeInfo[0].Name -and -not ([string]$volumeInfo[0].Name).StartsWith('\\')) { $mountName = ([string]$volumeInfo[0].Name).TrimEnd('\') }
+                } catch { }
+                $script:VolumeMountNames[$volumeKey] = $mountName
+            }
+            if ($script:VolumeMountNames[$volumeKey]) { return $script:VolumeMountNames[$volumeKey] + $volumeRest }
+            return $volumeKey + $volumeRest
+        }
+    }
     return $FullPath
 }
 
@@ -206,7 +226,8 @@ function Get-InnerException([Exception]$Exception) {
 # 例外メッセージに含まれる \\?\ 付きのパスを、表示用のパスに戻す。
 # .NET のメッセージは途中や末尾に改行が入ることがあるため、1 行にまとめる
 function Get-ErrorText([Exception]$Exception) {
-    $text = $Exception.Message.Replace('\\?\UNC\', '\\').Replace('\\?\', '')
+    # \\?\ を外すのは、後ろがドライブ文字のときだけ（\\?\Volume{…}\ から外すと相対パスに見えるため）
+    $text = [regex]::Replace($Exception.Message.Replace('\\?\UNC\', '\\'), '\\\\\?\\(?=[A-Za-z]:)', '')
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
@@ -339,7 +360,7 @@ function Resolve-FullPath([string]$Text) {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
         $full = [IO.Path]::GetFullPath($full)
     } catch { }
-    if ($full -notmatch '^[A-Za-z]:\\$' -and $full -ne '/') { $full = $full.TrimEnd('\') }
+    if ($full -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$' -and $full -ne '/') { $full = $full.TrimEnd('\') }
     return $full
 }
 
@@ -865,12 +886,19 @@ foreach ($text in $rootTexts) {
     $roots.Add([pscustomobject]@{ Full = $rootFull; Long = $rootLong; FinalLong = $finalLong })
 }
 
-# 同じフォルダや、片方の中にあるフォルダを指定すると、同じファイルを二重に数えてしまう
+# 2 つのパスが、同じフォルダか、片方がもう片方の中にあるか
+function Test-PathOverlap([string]$First, [string]$Second) {
+    $firstPrefix  = $First.TrimEnd('\') + '\'
+    $secondPrefix = $Second.TrimEnd('\') + '\'
+    return $firstPrefix.StartsWith($secondPrefix, [StringComparison]::OrdinalIgnoreCase) -or $secondPrefix.StartsWith($firstPrefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
+# 同じフォルダや、片方の中にあるフォルダを指定すると、同じファイルを二重に数えてしまう。
+# SUBST などの別の書き方で同じ場所を指定したときのため、実際の場所が分かれば、実際の場所でも比べる
 for ($i = 0; $i -lt $roots.Count; $i++) {
     for ($j = $i + 1; $j -lt $roots.Count; $j++) {
-        $firstPrefix  = $roots[$i].Full.TrimEnd('\') + '\'
-        $secondPrefix = $roots[$j].Full.TrimEnd('\') + '\'
-        if ($firstPrefix.StartsWith($secondPrefix, [StringComparison]::OrdinalIgnoreCase) -or $secondPrefix.StartsWith($firstPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        if ((Test-PathOverlap $roots[$i].Full $roots[$j].Full) -or
+                ($roots[$i].FinalLong -and $roots[$j].FinalLong -and (Test-PathOverlap $roots[$i].FinalLong $roots[$j].FinalLong))) {
             Stop-WithError ('指定したフォルダの片方が、もう片方の中にあります: {0} と {1}' -f $roots[$i].Full, $roots[$j].Full)
         }
     }
@@ -888,12 +916,19 @@ if ($mode -eq 'Move') {
     $moveExists = $false
     try { $moveExists = [IO.Directory]::Exists($moveLong) } catch { }
     if (-not $moveExists) { Stop-WithError ('移す先のフォルダが見つかりません: {0}。先に作ってから実行してください' -f $moveFull) }
-    $rootPrefix = $roots[0].Full.TrimEnd('\') + '\'
-    $movePrefix = $moveFull.TrimEnd('\') + '\'
-    if ($rootPrefix.StartsWith($movePrefix, [StringComparison]::OrdinalIgnoreCase) -or $movePrefix.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    # 実際の場所（SUBST・ネットワークドライブ・リンクの先をたどった後）。重なりと同じドライブかを、書き方の違いで誤らないように使う
+    $moveFinal = $null
+    if ($nativeReady) { try { $moveFinal = ([WbRemoveOldFileNative]::GetFinalPath($moveLong)).TrimEnd('\') } catch { } }
+    if ((Test-PathOverlap $roots[0].Full $moveFull) -or ($moveFinal -and $roots[0].FinalLong -and (Test-PathOverlap $roots[0].FinalLong $moveFinal))) {
         Stop-WithError ('移す先が、調べるフォルダと重なっています: {0} と {1}' -f $roots[0].Full, $moveFull)
     }
-    try { $sameVolume = [string]::Equals([IO.Path]::GetPathRoot($roots[0].Full), [IO.Path]::GetPathRoot($moveFull), [StringComparison]::OrdinalIgnoreCase) } catch { }
+    try {
+        if ($moveFinal -and $roots[0].FinalLong) {
+            $sameVolume = [string]::Equals([IO.Path]::GetPathRoot((ConvertTo-DisplayPath ($roots[0].FinalLong + '\'))), [IO.Path]::GetPathRoot((ConvertTo-DisplayPath ($moveFinal + '\'))), [StringComparison]::OrdinalIgnoreCase)
+        } else {
+            $sameVolume = [string]::Equals([IO.Path]::GetPathRoot($roots[0].Full), [IO.Path]::GetPathRoot($moveFull), [StringComparison]::OrdinalIgnoreCase)
+        }
+    } catch { }
 }
 
 # -Include は名前に当てはめる
@@ -928,12 +963,17 @@ if ($OutputFolder) {
     $outText = Resolve-StartPath (Expand-PathText $outText)
 }
 
-# 実行しているスクリプトのファイルは、古くても対象にしない（調べるときは \\?\ 付きのパスで比べる）
-$selfLong = $null
+# 実行しているスクリプトのファイルは、古くても対象にしない（調べるときは \\?\ 付きのパスで比べる）。
+# SUBST などの別の書き方でたどったときのため、名前が同じファイルは実際の場所でも比べる
+$selfLong  = $null
+$selfName  = $null
+$selfFinal = $null
 if ($PSCommandPath) {
     $selfFull = $PSCommandPath
     try { $selfFull = [IO.Path]::GetFullPath($PSCommandPath) } catch { }
     $selfLong = ConvertTo-LongPath $selfFull
+    $selfName = [IO.Path]::GetFileName($selfFull)
+    if ($nativeReady) { try { $selfFinal = [WbRemoveOldFileNative]::GetFinalPath($selfLong) } catch { } }
 }
 
 $startTime = Get-Date
@@ -952,8 +992,10 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
-        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）
-        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((ConvertTo-DisplayPath $baseDir))
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）。ドライブだけ（C:）はルートにする
+        $baseDir = ConvertTo-DisplayPath $baseDir
+        if ($baseDir -match '^[A-Za-z]:$') { $baseDir += '\' }
+        $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant '{0}{1}_{2:yyyyMMdd_HHmmss}' $OutputPrefix $machineName $startTime
@@ -1365,7 +1407,9 @@ try {
                 # このツールの結果のフォルダは、中を見ない（前の実行の記録を消さないように）
                 if ($isDir -and $OutputNameRule.IsMatch($entry.Name)) {
                     $outputDisplay = ConvertTo-DisplayPath $entry.FullName
-                    if (-not [string]::Equals($outputDisplay, $runDir, [StringComparison]::OrdinalIgnoreCase)) {
+                    # 今回の結果のフォルダは数えない（別の書き方でたどったときのため、名前でも比べる。名前には日時が入る）
+                    if (-not ([string]::Equals($outputDisplay, $runDir, [StringComparison]::OrdinalIgnoreCase) -or
+                              ($runDir -and [string]::Equals($entry.Name, [IO.Path]::GetFileName($runDir), [StringComparison]::OrdinalIgnoreCase)))) {
                         $excludedCount++
                         Add-Skip '除外指定' $outputDisplay 'このツールの結果のフォルダ'
                     }
@@ -1398,7 +1442,9 @@ try {
                     continue
                 }
                 if ($hasInclude -and -not (Test-IncludeMatch $entry.Name)) { continue }
-                if ($selfLong -and [string]::Equals($entry.FullName, $selfLong, [StringComparison]::OrdinalIgnoreCase)) {
+                if ($selfLong -and ([string]::Equals($entry.FullName, $selfLong, [StringComparison]::OrdinalIgnoreCase) -or
+                        ($selfFinal -and $node.Root.FinalLong -and [string]::Equals($entry.Name, $selfName, [StringComparison]::OrdinalIgnoreCase) -and
+                         [string]::Equals((Get-ExpectedFinal $node (ConvertTo-DisplayPath $entry.FullName)), $selfFinal, [StringComparison]::OrdinalIgnoreCase)))) {
                     $excludedCount++
                     Add-Skip '除外指定' (ConvertTo-DisplayPath $entry.FullName) 'このツールのスクリプト'
                     continue
@@ -1595,7 +1641,8 @@ try {
                 $free = Get-FreeSpace $moveFull
                 if ($free -ge 0 -and $free -lt $targetBytes) {
                     $driveText = $moveFull
-                    try { $driveText = [IO.Path]::GetPathRoot($moveFull) } catch { }
+                    # 5.1 の GetPathRoot は \\?\Volume{…}\ の形に空を返すので、そのときは移す先をそのまま書く
+                    try { $moveRoot = [IO.Path]::GetPathRoot($moveFull); if ($moveRoot) { $driveText = $moveRoot } } catch { }
                     Stop-WithError ('移す先の空き容量が足りないため、移さずに止めました（必要 {0}・空き {1}）: {2}' -f (Format-Size $targetBytes), (Format-Size $free), $driveText)
                 }
             }
