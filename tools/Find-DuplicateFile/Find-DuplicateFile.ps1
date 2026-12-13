@@ -637,6 +637,8 @@ function New-NameMatcher([string]$Text) {
 $excludeTexts = Get-PatternText $Exclude '-Exclude'
 $excludeRules = @(
     foreach ($text in $excludeTexts) {
+        # \\?\ 付きの書き方は、比べる相手（調べたパスの表示の形）にそろえる
+        if ($text.StartsWith('\\?\')) { $text = ConvertTo-DisplayPath $text }
         if ($text -match '^([A-Za-z]:\\|\\\\)') {
             [pscustomobject]@{ Text = $text; Scope = 'Full'; Matcher = (New-NameMatcher $text) }
         } elseif ($text.Contains('\')) {

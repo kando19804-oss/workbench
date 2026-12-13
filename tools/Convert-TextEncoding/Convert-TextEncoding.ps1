@@ -565,6 +565,8 @@ $filterLabel = if ($Filter) { $filterTexts -join ', ' } else { '既定の拡張�
 $excludeRules = @(
     foreach ($text in (Split-List $Exclude)) {
         if ($text.Contains('"')) { Stop-WithQuoteError '-Exclude' $text }
+        # \\?\ 付きの書き方は、比べる相手（調べたパスの表示の形）にそろえる
+        if ($text.StartsWith('\\?\')) { $text = ConvertTo-DisplayPath $text }
         if ($text -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$') { $text = $text.TrimEnd('\') }
         if ($text) { [pscustomobject]@{ Text = $text; Matcher = (New-Wildcard $text $false) } }
     }

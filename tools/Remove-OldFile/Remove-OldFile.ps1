@@ -943,6 +943,8 @@ function Test-IncludeMatch([string]$Name) {
 # 相対パスの先頭の \ と .\ は「直下から」の意味なので外す
 $excludeRules = @(
     foreach ($text in (Get-ListText $Exclude '-Exclude')) {
+        # \\?\ 付きの書き方は、比べる相手（調べたパスの表示の形）にそろえる
+        if ($text.StartsWith('\\?\')) { $text = ConvertTo-DisplayPath $text }
         $text = $text.TrimEnd('\')
         if (-not $text) { continue }
         if ($text -match '^([A-Za-z]:\\|\\\\)') {
@@ -963,17 +965,23 @@ if ($OutputFolder) {
     $outText = Resolve-StartPath (Expand-PathText $outText)
 }
 
+# ファイルのサイズ・作成日時・更新日時をつないだ文字列（読めないときは空）
+function Get-FileStamp($Info) {
+    try { return '{0}|{1}|{2}' -f $Info.Length, $Info.CreationTimeUtc.Ticks, $Info.LastWriteTimeUtc.Ticks } catch { return '' }
+}
+
 # 実行しているスクリプトのファイルは、古くても対象にしない（調べるときは \\?\ 付きのパスで比べる）。
-# SUBST などの別の書き方でたどったときのため、名前が同じファイルは実際の場所でも比べる
+# 共有フォルダ越し（\\localhost\C$\…）や SUBST などの別の書き方でたどったときのため、名前が同じファイルは、
+# サイズ・作成日時・更新日時でも比べ、同じなら（同じファイルか、その写しとして）対象にしない
 $selfLong  = $null
 $selfName  = $null
-$selfFinal = $null
+$selfStamp = ''
 if ($PSCommandPath) {
     $selfFull = $PSCommandPath
     try { $selfFull = [IO.Path]::GetFullPath($PSCommandPath) } catch { }
-    $selfLong = ConvertTo-LongPath $selfFull
-    $selfName = [IO.Path]::GetFileName($selfFull)
-    if ($nativeReady) { try { $selfFinal = [WbRemoveOldFileNative]::GetFinalPath($selfLong) } catch { } }
+    $selfLong  = ConvertTo-LongPath $selfFull
+    $selfName  = [IO.Path]::GetFileName($selfFull)
+    try { $selfStamp = Get-FileStamp ([IO.FileInfo]::new($selfLong)) } catch { }
 }
 
 $startTime = Get-Date
@@ -1443,8 +1451,8 @@ try {
                 }
                 if ($hasInclude -and -not (Test-IncludeMatch $entry.Name)) { continue }
                 if ($selfLong -and ([string]::Equals($entry.FullName, $selfLong, [StringComparison]::OrdinalIgnoreCase) -or
-                        ($selfFinal -and $node.Root.FinalLong -and [string]::Equals($entry.Name, $selfName, [StringComparison]::OrdinalIgnoreCase) -and
-                         [string]::Equals((Get-ExpectedFinal $node (ConvertTo-DisplayPath $entry.FullName)), $selfFinal, [StringComparison]::OrdinalIgnoreCase)))) {
+                        ($selfStamp -and [string]::Equals($entry.Name, $selfName, [StringComparison]::OrdinalIgnoreCase) -and
+                         [string]::Equals((Get-FileStamp $entry), $selfStamp, [StringComparison]::Ordinal)))) {
                     $excludedCount++
                     Add-Skip '除外指定' (ConvertTo-DisplayPath $entry.FullName) 'このツールのスクリプト'
                     continue

@@ -440,6 +440,8 @@ if ($PSBoundParameters.ContainsKey('Depth')) {
 # 相対パスの先頭の \ と .\ は「直下から」の意味なので外す
 $excludeRules = @(
     foreach ($text in (Get-ListText $Exclude '-Exclude')) {
+        # \\?\ 付きの書き方は、比べる相手（調べたパスの表示の形）にそろえる
+        if ($text.StartsWith('\\?\')) { $text = ConvertTo-DisplayPath $text }
         $text = $text.TrimEnd('\')
         if (-not $text) { continue }
         if ($text -match '^([A-Za-z]:\\|\\\\)') {
@@ -1642,7 +1644,8 @@ if ($rootTexts.Count -eq 0) {
         try { $real = ConvertTo-DisplayPath ([WbFolderPermNative]::GetFinalPath($rootLong)).TrimEnd('\') } catch { }
         if ($real -match '^[A-Za-z]:$') { $real += '\' }
         Assert-AclVolume $real $rootFull
-        if ($real -match '^\\\\([^\\]+)\\([^\\]+)(\\.*)?$') {
+        # \\?\ で始まるのは、ドライブ文字のないこの PC のボリューム（\\?\Volume{…}\）。共有フォルダではない
+        if (-not $real.StartsWith('\\?\') -and $real -match '^\\\\([^\\]+)\\([^\\]+)(\\.*)?$') {
             # 共有フォルダ（ネットワークドライブを含む）。名前は、サーバーに問い合わせる
             $server = $Matches[1]
             $shareName = $Matches[2]
