@@ -52,7 +52,7 @@
     共有フォルダに保存した、複数のサーバーの結果を並べます。
 
 .NOTES
-    Get-ServerInventory 1.1.0
+    Get-ServerInventory 1.1.1
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -83,7 +83,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.1.1'
 $ToolName      = 'Get-ServerInventory'
 $ToolTitle     = 'パラメータシート出力'
 $CellWidth     = 30       # 画面の表の IP アドレスや DNS サーバーの幅（半角の文字数）。超える分は「ほか N 件」にまとめる。3 列あるので、120 桁に収まるように 30 にする
@@ -685,6 +685,8 @@ function Read-ParamCpu {
 
 # 画面の「8.0 GB × 2」のために、スロットごとの容量を覚えておく
 $memorySlots = New-Object 'System.Collections.Generic.List[long]'
+# メモリのメーカーと型番で、値がないことを表す文字（Hyper-V の仮想マシンの型番の None など）。書かない
+$MemoryNoValue = [System.Collections.Generic.HashSet[string]]::new([string[]]@('None', 'Unknown', 'Not Specified', 'Undefined', 'To Be Filled By O.E.M.'), [StringComparer]::OrdinalIgnoreCase)
 function Read-ParamMemory {
     $total = [long]0
     foreach ($module in (Get-CimList 'Win32_PhysicalMemory')) {
@@ -703,7 +705,7 @@ function Read-ParamMemory {
         $speed = [int](Get-OptionalValue $module 'ConfiguredClockSpeed')
         if ($speed -le 0) { $speed = [int](Get-OptionalValue $module 'Speed') }
         if ($speed -gt 0) { $parts += Format-Invariant '{0:N0} MHz' $speed }
-        $maker = (@((ConvertTo-CellText $module.Manufacturer), (ConvertTo-CellText $module.PartNumber)) | Where-Object { $_ }) -join ' '
+        $maker = (@((ConvertTo-CellText $module.Manufacturer), (ConvertTo-CellText $module.PartNumber)) | Where-Object { $_ -and -not $MemoryNoValue.Contains($_) }) -join ' '
         if ($maker) { $parts += $maker }
         Set-Param 'メモリ' $item ($parts -join '、')
     }
