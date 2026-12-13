@@ -856,7 +856,8 @@ try {
             Assert-Equal ('止まる: ' + $case[0]) ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains($case[2]), [IO.Directory]::Exists($stopOut)) '1/True/False'
         }
         $run = Invoke-ViaCmd ('"{0}" -NoProfile -ExecutionPolicy Bypass -File "{1}" -Restore "{2}\" -Force "a b"' -f $Exe, $tool, $rep2.Dir)
-        Assert-Equal '-Restore "パス\" の後ろに空白を含む値: 引用符のヒント' ('{0}/{1}' -f $run.Code, $run.Log.Contains('-Restore の値に引用符（"）が残っています')) '1/True'
+        # 案内の例は、引用符が残っていたパラメーターの名前で書く（1.0.2 までは、どのパラメーターでも -Path の例だった）
+        Assert-Equal '-Restore "パス\" の後ろに空白を含む値: 引用符のヒント' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains('-Restore の値に引用符（"）が残っています'), $run.Log.Contains('（例: -Restore "C:\data"）')) '1/True/True'
 
         Write-Section '本物の環境では起きない条件（ツールを書き換えたコピー）'
         $pt = Join-Path $workRoot 'pt'
@@ -1042,7 +1043,9 @@ try {
     $run = Invoke-ViaCmd ('{0} -NoSave -From 127.0.0.1 -Path "{1}\"' -f $cmdBase, $main)
     Assert-Equal '最後の引数が "パス\"' ('{0}/{1}' -f $run.Code, $run.Log.Contains('127.0.0.1 を指すもの 18 件')) '0/True'
     $run = Invoke-ViaCmd ('{0} -Path "{1}\" -From 127.0.0.1 -NoSave' -f $cmdBase, $main)
-    Assert-Equal '"パス\" の後ろに引数: ヒントを出して止まる（%ERRORLEVEL% は 1）' ('{0}/{1}/{2}/{3}' -f $run.Code, $run.Log.Contains('-Path の値に引用符'), $run.Log.Contains('最後に \ を付けないでください'), $run.Log.Contains('ショートカットのリンク先置き換え (')) '1/True/True/False'
+    Assert-Equal '"パス\" の後ろに引数: ヒントを出して止まる（%ERRORLEVEL% は 1）' ('{0}/{1}/{2}/{3}' -f $run.Code, $run.Log.Contains('-Path の値に引用符'), $run.Log.Contains('最後に \ を付けないでください（例: -Path "C:\data"）'), $run.Log.Contains('ショートカットのリンク先置き換え (')) '1/True/True/False'
+    $run = Invoke-ViaCmd ('{0} -Path "{1}" -From "\\127.0.0.1\" -To localhost "a b"' -f $cmdBase, $main)
+    Assert-Equal '-From "\\サーバー\" の後ろに空白を含む値: 例はサーバーの形' ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains('-From の値に引用符'), $run.Log.Contains('（例: -From "\\192.168.1.10\営業"）')) '1/True/True'
     $run = Invoke-ViaCmd ('{0} -Path ''{1}'' -From ''127.0.0.1'',''127.0.0.10'' -NoSave' -f $cmdBase, $main)
     Assert-Equal 'cmd で '' で囲んだ -Path と -From' ('{0}/{1}' -f $run.Code, $run.Log.Contains('を指すもの 20 件')) '0/True'
     if ($hasShare) {
