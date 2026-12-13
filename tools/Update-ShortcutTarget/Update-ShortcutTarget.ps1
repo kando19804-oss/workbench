@@ -363,7 +363,7 @@ function Resolve-FullPath([string]$Text) {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
         $full = [IO.Path]::GetFullPath($full)
     } catch { }
-    if ($full -notmatch '^[A-Za-z]:\\$' -and $full -ne '/') { $full = $full.TrimEnd('\') }
+    if ($full -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$' -and $full -ne '/') { $full = $full.TrimEnd('\') }
     return $full
 }
 
@@ -2150,7 +2150,7 @@ try {
     Write-Progress -Activity $ToolTitle -Completed
 
     # 大文字と小文字だけが違うサーバーの書き方を、件数の多いもの（同じ数なら文字の番号の順で先のもの）にそろえる。
-    # WScript.Shell は全部大文字の部分を書き直して返す（\\FS01\DATA → \\Fs01\data）ため、.lnk と .url で書き方が混ざる
+    # WScript.Shell は、サーバーと共有名に小文字が 1 つもないと書き直して返す（\\FS01\DATA → \\Fs01\data）ため、.lnk と .url で書き方が混ざる
     $spellCounts = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
     foreach ($entry in $items) {
         foreach ($name in $entry.Servers) { if ($spellCounts.ContainsKey($name)) { $spellCounts[$name]++ } else { $spellCounts[$name] = 1 } }
