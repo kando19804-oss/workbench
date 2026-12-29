@@ -292,33 +292,41 @@ function Resolve-StartPath([string]$Text) {
     return $Text
 }
 
-# %TEMP% などの環境変数を展開する。名前を打ち間違えると %名前% のまま残り、その名前のフォルダに保存してしまうため止める。
-# URL エンコードされたフォルダ名（%E3%81%82 など）を誤って止めないよう、16 進 2 桁の %XX% は対象にしない
 # 設定ファイルに書いた相対パスを、設定ファイルのあるフォルダ（BaseDir）から見たフルパスにする。
 # BaseDir が \\?\ 付き（ドライブ文字のないボリュームの \\?\Volume{…}\ など）のときは、GetFullPath が . と .. をたどらないため、
-# BaseDir の名前を仮の名前に置き換えたドライブのパスで相対パスの部分だけをたどり、元の名前に戻す（BaseDir の部分は書いたとおりのまま）
+# 相対パスの部分だけを自分でたどる（BaseDir の部分は書いたとおりのまま。ルートより上には上がらない。ディスクには問い合わせない）。
+# 名前の後ろのピリオドと空白は、GetFullPath と同じく、最後の名前からはすべて、途中の名前からはピリオド 1 つだけを落とす（.. で終わる名前は落とさない）
 function Join-ConfigPath([string]$BaseDir, [string]$Relative) {
-    $joined = $BaseDir.TrimEnd('\') + '\' + $Relative
     if (-not $BaseDir.StartsWith('\\?\')) {
+        $joined = $BaseDir.TrimEnd('\') + '\' + $Relative
         try { $joined = [IO.Path]::GetFullPath($joined) } catch { }
         return $joined
     }
-    $root  = [regex]::Match($BaseDir, '^\\\\\?\\(UNC\\[^\\]+\\[^\\]+|[^\\]+)').Value
-    $names = @($BaseDir.Substring($root.Length).Split([char]'\') | Where-Object { $_ })
-    $stand = @(for ($i = 0; $i -lt $names.Count; $i++) { 'wbcfg{0}~' -f $i })
-    try {
-        $full = [IO.Path]::GetFullPath('Z:\' + ((@($stand) + $Relative) -join '\'))
-    } catch {
-        return $joined
+    $root  = [regex]::Match($BaseDir, '(?i)^\\\\\?\\(UNC\\[^\\]+\\[^\\]+|[^\\]+)').Value
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in $BaseDir.Substring($root.Length).Split([char]'\')) { if ($name.Length -gt 0) { $parts.Add($name) } }
+    $names = $Relative.Split([char[]]@('\', '/'))
+    for ($i = 0; $i -lt $names.Length; $i++) {
+        $name = $names[$i]
+        # -eq はソフトハイフンなどを無視して比べるため、序数で比べる
+        if ($name.Length -eq 0 -or [string]::Equals($name, '.', [StringComparison]::Ordinal)) { continue }
+        if ([string]::Equals($name, '..', [StringComparison]::Ordinal)) {
+            if ($parts.Count -gt 0) { $parts.RemoveAt($parts.Count - 1) }
+            continue
+        }
+        if ($i -eq $names.Length - 1) {
+            $name = $name.TrimEnd([char[]]@('.', ' '))
+        } elseif ($name.EndsWith('.', [StringComparison]::Ordinal) -and -not $name.EndsWith('..', [StringComparison]::Ordinal)) {
+            $name = $name.Substring(0, $name.Length - 1)
+        }
+        if ($name.Length -gt 0) { $parts.Add($name) }
     }
-    $rest = @($full.Substring(3).Split([char]'\'))
-    $kept = 0
-    while ($kept -lt $rest.Count -and $kept -lt $stand.Count -and [string]::Equals($rest[$kept], $stand[$kept], [StringComparison]::Ordinal)) { $kept++ }
-    $tail = @(@($names | Select-Object -First $kept) + @($rest | Select-Object -Skip $kept) | Where-Object { $_ })
-    if ($tail.Count -eq 0) { return $root + '\' }
-    return $root + '\' + ($tail -join '\')
+    if ($parts.Count -eq 0) { return $root + '\' }
+    return $root + '\' + ($parts -join '\')
 }
 
+# %TEMP% などの環境変数を展開する。名前を打ち間違えると %名前% のまま残り、その名前のフォルダに保存してしまうため止める。
+# URL エンコードされたフォルダ名（%E3%81%82 など）を誤って止めないよう、16 進 2 桁の %XX% は対象にしない
 function Expand-ConfigVariable([int]$LineNumber, [string]$Text) {
     $expanded = [Environment]::ExpandEnvironmentVariables($Text)
     if ($expanded -match '%(?![0-9A-Fa-f]{2}%)[A-Za-z_][^%\\=\s]*%') { Stop-WithConfigError $LineNumber ('定義されていない環境変数です: {0}' -f $Matches[0]) }
