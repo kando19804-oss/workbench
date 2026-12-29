@@ -663,6 +663,7 @@ try {
     $pxRoot = Join-Path $workRoot 'prefix'
     [void][IO.Directory]::CreateDirectory($pxRoot)
     $pxTool = $tool
+    $pxKinds = @('p', 'v', 'n')   # 試す書き方（ツールごとの部分で減らす。robocopy は \\?\Volume{…}\ の形を受け付けないので、Backup-Folder のコピー元とコピー先は n を試さない）
     $pxBaseCode = ''
     $pxDrive = $workRoot.Substring(0, 3)
     $pxNoLetter = @{}
@@ -740,7 +741,7 @@ try {
         $base = Invoke-PrefixCase 'out_base' ($ToolArgs + @('-OutputFolder', $baseOut))
         $script:pxBaseCode = "$($base.Code)"
         Assert-Equal '\\?\ なしの -OutputFolder（比べる基準）' ('{0}/{1}/{2}' -f (Get-PrefixCount $baseOut), $base.Log.Contains("保存先: $baseOut\"), $base.Log.Contains('\\?\')) '1/True/False'
-        foreach ($kind in 'p', 'v', 'n') {
+        foreach ($kind in $pxKinds) {
             $kindText = Get-PrefixLabel $kind
             if ($kind -ne 'p' -and -not $pxVolume) { Write-Skip "$kindText の -OutputFolder" 'ボリュームの名前を取れないため'; continue }
             $out = "$pxRoot\out_$kind"
@@ -755,7 +756,7 @@ try {
         $baseOut = "$pxRoot\in_${Key}_base"
         $base = Invoke-PrefixCase "in_${Key}_base" ((& $MakeArgs { param([string]$Path) $Path }) + @('-OutputFolder', $baseOut))
         Assert-Equal "\\?\ なしの $Label（比べる基準）" ('{0}/{1}' -f $base.Log.Contains($Shown), $base.Log.Contains('\\?\')) 'True/False'
-        foreach ($kind in 'p', 'v', 'n') {
+        foreach ($kind in $pxKinds) {
             $kindText = Get-PrefixLabel $kind
             if ($kind -ne 'p' -and -not $pxVolume) { Write-Skip "$kindText の $Label" 'ボリュームの名前を取れないため'; continue }
             $convert = if ($kind -eq 'p') { { param([string]$Path) '\\?\' + $Path } } else { { param([string]$Path) $pxVolume + $Path.Substring(3) } }
@@ -767,19 +768,44 @@ try {
             Assert-Equal "$kindText の $Label" ('{0}/{1}/{2}/{3}/{4}' -f $run.Code, $run.Cwd, $run.Log.Contains((ConvertTo-PrefixShown $kind $Shown)), $run.Log.Contains('\\?\'), $sameCsv) ('{0}/0/True/{1}/True' -f $base.Code, $expectPrefix)
         }
     }
-    # 設定ファイルを p・v・n で指定する。中の相対パス（OutputFolder = .\out）は、設定ファイルのフォルダから見る。
-    # n は .\ を付けずに書く（ドライブ文字のないボリュームは \\?\ の形のまま扱い、GetFullPath が . と .. をたどらないため。止まるだけなので直さない）
+    # 設定ファイルを p・v・n で指定する。中の相対パスは、設定ファイルのフォルダから見る。.. と . を通り、最後にピリオドを付けた書き方（..\cfg_p\.\out.）にする（名前の後ろのピリオドは落とす）
+    # （ドライブ文字のないボリュームは \\?\ の形のまま扱うため、GetFullPath が . と .. をたどらず、保存先に書き込めなかった）
     function Test-PrefixConfig([string[]]$ToolArgs, [string[]]$ConfigLines = @()) {
-        foreach ($kind in 'p', 'v', 'n') {
+        foreach ($kind in $pxKinds) {
             $kindText = Get-PrefixLabel $kind
             if ($kind -ne 'p' -and -not $pxVolume) { Write-Skip "$kindText の -ConfigFile" 'ボリュームの名前を取れないため'; continue }
             $cfgDir = "$pxRoot\cfg_$kind"
             [void][IO.Directory]::CreateDirectory($cfgDir)
-            $outLine = if ($kind -eq 'n') { 'OutputFolder = out' } else { 'OutputFolder = .\out' }
+            $outLine = 'OutputFolder = ..\cfg_{0}\.\out.' -f $kind
             [IO.File]::WriteAllLines("$cfgDir\settings.ini", [string[]](@('# \\?\ 付きのパスで指定する設定ファイル', $outLine) + $ConfigLines), (New-Object Text.UTF8Encoding $true))
             $run = Invoke-PrefixCase "cfg_$kind" ($ToolArgs + @('-ConfigFile', (ConvertTo-PrefixPath $kind "$cfgDir\settings.ini"))) (Get-PrefixTool $kind)
             Assert-Equal "$kindText の -ConfigFile（中の相対パスは設定ファイルのフォルダから）" ('{0}/{1}/{2}/{3}/{4}' -f $run.Code, (Get-PrefixCount "$cfgDir\out"), $run.Cwd, $run.Log.Contains('設定ファイル: ' + (ConvertTo-PrefixShown $kind "$cfgDir\settings.ini")), $run.Log.Contains('\\?\')) ('{0}/1/0/True/{1}' -f $pxBaseCode, ($kind -eq 'n'))
         }
+        # 相対パスの名前の後ろのピリオドと空白を、\\?\ なしのとき（GetFullPath）と同じに扱うこと（ツールから関数を切り出して比べる）。
+        # \\?\ 付きの分岐で、途中の名前の後ろの空白まで落としていた（同じ設定ファイルでも、置いたボリュームで保存先の名前が変わった）
+        $fnAst = [Management.Automation.Language.Parser]::ParseFile($pxTool, [ref]$null, [ref]$null).Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Join-ConfigPath' }, $true)
+        if (-not $fnAst) { Assert-Equal 'Join-ConfigPath を切り出せる' 'False' 'True'; return }
+        . ([scriptblock]::Create($fnAst.Extent.Text))
+        $jcBase  = 'C:\wbtest-base\cfg'   # ディスクに問い合わせない（~ を含まない）パス
+        $jcNames = [System.Collections.Generic.List[string]]::new()
+        foreach ($len in 1..3) {
+            for ($k = 0; $k -lt [Math]::Pow(3, $len); $k++) {
+                $name = ''; $rest = $k
+                for ($j = 0; $j -lt $len; $j++) { $name += @('a', '.', ' ')[$rest % 3]; $rest = [Math]::Floor($rest / 3) }
+                $jcNames.Add($name)
+            }
+        }
+        foreach ($name in ('..' + [char]0xAD), [string][char]0xAD, 'x..', 'x...', '..x.') { $jcNames.Add($name) }
+        $jcDiff = @()
+        foreach ($name in $jcNames) {
+            foreach ($form in '{0}', '{0}\x', '{0}\', 'a\{0}\x', 'a/{0}/x') {
+                $rel = $form -f $name
+                $expected = ([IO.Path]::GetFullPath("$jcBase\$rel")) -replace '(?<!:)\\$', ''
+                $actual   = ((Join-ConfigPath ('\\?\' + $jcBase) $rel) -replace '^\\\\\?\\', '') -replace '(?<!:)\\$', ''
+                if (-not [string]::Equals($expected, $actual, [StringComparison]::Ordinal)) { $jcDiff += ('[{0}] {1} / {2}' -f $rel, $expected, $actual).Replace([string][char]0xAD, '<U+00AD>') }
+            }
+        }
+        Assert-Equal ('設定ファイルの相対パスの名前の後ろのピリオドと空白（\\?\ なしと同じ。{0} とおり）' -f ($jcNames.Count * 5)) ('{0} {1}' -f $jcDiff.Count, ($jcDiff | Select-Object -First 1)).Trim() '0'
     }
     # -Exclude に p・v・n のフルパスを書いても、\\?\ なしで書いたときと同じものを除くこと。Marker は、除かないときだけ MarkerFile（CSV の名前）に出る文字
     function Test-PrefixExclude([string[]]$ToolArgs, [string]$Excluded, [string]$Marker, [string]$MarkerFile = '*.csv') {
@@ -788,7 +814,7 @@ try {
         [void](Invoke-PrefixCase 'ex_none' ($ToolArgs + @('-OutputFolder', $noneOut)))
         $plain = Invoke-PrefixCase 'ex_plain' ($ToolArgs + @('-Exclude', $Excluded, '-OutputFolder', $plainOut))
         Assert-Equal '-Exclude のフルパス（比べる基準。除かないときは結果に出る）' ('{0}/{1}' -f (Get-PrefixCsv $noneOut $MarkerFile).Contains($Marker), (Get-PrefixCsv $plainOut $MarkerFile).Contains($Marker)) 'True/False'
-        foreach ($kind in 'p', 'v', 'n') {
+        foreach ($kind in $pxKinds) {
             $kindText = Get-PrefixLabel $kind
             if ($kind -ne 'p' -and -not $pxVolume) { Write-Skip "$kindText の -Exclude" 'ボリュームの名前を取れないため'; continue }
             $out = "$pxRoot\ex_$kind"
