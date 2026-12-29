@@ -56,7 +56,7 @@
     ダブルクリック用の起動ファイルと、設定ファイルのひな形を作ります。
 
 .NOTES
-    Backup-Folder 1.1.0
+    Backup-Folder 1.1.1
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -91,7 +91,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.1.1'
 $Invariant     = [Globalization.CultureInfo]::InvariantCulture
 $Utf8Bom       = New-Object Text.UTF8Encoding $true
 $RobocopyExe   = Join-Path ([Environment]::SystemDirectory) 'Robocopy.exe'
@@ -121,11 +121,31 @@ function ConvertTo-LongPath([string]$FullPath) {
     return '\\?\' + $FullPath
 }
 
-# 表示・保存用に \\?\ を外す
-# （\\?\Volume{…}\ のように、外すと通常の書き方にならないものは外さない。外すと相対パスとして扱われるため）
+# 表示・保存用に \\?\ を外す。\\?\Volume{…}\ は、ドライブ文字（かマウント先のフォルダ）のあるボリュームなら、その形にする
+# （ないボリュームは \\?\ を外さない。外すと相対パスとして扱われるため。調べた結果は覚えておき、ボリュームごとに 1 回だけ問い合わせる）
+$VolumeMountNames = @{}
 function ConvertTo-DisplayPath([string]$FullPath) {
-    if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $FullPath.Substring(8) }
     if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\Volume{', [StringComparison]::OrdinalIgnoreCase)) {
+        $volumeEnd = $FullPath.IndexOf('}')
+        $volumeRest = if ($volumeEnd -gt 0) { $FullPath.Substring($volumeEnd + 1) } else { 'x' }
+        if ($volumeRest -eq '' -or $volumeRest.StartsWith('\')) {
+            $volumeKey = $FullPath.Substring(0, $volumeEnd + 1)
+            # \\?\Volume{…} だけ（最後の \ なし）は、ボリュームそのもの（デバイス）を指すため、ルートにする
+            if ($volumeRest -eq '') { $volumeRest = '\' }
+            if (-not $script:VolumeMountNames.ContainsKey($volumeKey)) {
+                $mountName = ''
+                try {
+                    $volumeInfo = @(Get-CimInstance -ClassName Win32_Volume -Filter ("DeviceID='{0}\\'" -f $volumeKey.Replace('\', '\\')) -ErrorAction Stop)
+                    if ($volumeInfo.Count -eq 1 -and $volumeInfo[0].Name -and -not ([string]$volumeInfo[0].Name).StartsWith('\\')) { $mountName = ([string]$volumeInfo[0].Name).TrimEnd('\') }
+                } catch { }
+                $script:VolumeMountNames[$volumeKey] = $mountName
+            }
+            if ($script:VolumeMountNames[$volumeKey]) { return $script:VolumeMountNames[$volumeKey] + $volumeRest }
+            return $volumeKey + $volumeRest
+        }
+    }
     return $FullPath
 }
 
@@ -160,7 +180,8 @@ function Get-InnerException([Exception]$Exception) {
 # 例外メッセージに含まれる \\?\ 付きのパスを、表示用のパスに戻す。
 # .NET のメッセージは途中や末尾に改行が入ることがあるため、1 行にまとめる
 function Get-ErrorText([Exception]$Exception) {
-    $text = $Exception.Message.Replace('\\?\UNC\', '\\').Replace('\\?\', '')
+    # \\?\ を外すのは、後ろがドライブ文字のときだけ（\\?\Volume{…}\ から外すと相対パスに見えるため）
+    $text = [regex]::Replace($Exception.Message.Replace('\\?\UNC\', '\\'), '\\\\\?\\(?=[A-Za-z]:)', '')
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
@@ -312,7 +333,7 @@ function Resolve-FullPath([string]$Text) {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
         $full = [IO.Path]::GetFullPath($full)
     } catch { }
-    if ($full -notmatch '^[A-Za-z]:\\$') { $full = $full.TrimEnd('\') }
+    if ($full -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$') { $full = $full.TrimEnd('\') }
     return $full
 }
 
@@ -333,7 +354,8 @@ function Get-DriveSpace([string]$FullPath) {
 
 # 共有フォルダやネットワークドライブを開けないときの案内。管理者として実行しているときは、そのことも添える
 function Get-NetworkHint([string]$FullPath) {
-    $isNetwork = $FullPath.StartsWith('\\')
+    # \\?\ で始まるのは \\?\Volume{…}\ のようなこの PC のボリューム（\\?\UNC\ は、ここに来る前に \\server\share の形にしている）
+    $isNetwork = $FullPath.StartsWith('\\') -and -not $FullPath.StartsWith('\\?\')
     if (-not $isNetwork -and $FullPath -match '^[A-Za-z]:') {
         try { $isNetwork = (New-Object IO.DriveInfo ($FullPath.Substring(0, 2))).DriveType -eq 'Network' } catch { }
         # 管理者として実行していると、通常のユーザーで割り当てたネットワークドライブはドライブごと見えない
@@ -859,6 +881,8 @@ try {
     }
     # 結果の保存先がコピー元の中にあると、次からは結果のフォルダもコピーされる
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
+    # ドライブだけ（C:）はルートにする（そのままだと、そのドライブの現在のフォルダになる）
+    if ($baseDir -match '^(\\\\\?\\)?[A-Za-z]:$') { $baseDir += '\' }
     $baseDir = Resolve-FullPath $baseDir
     if (($baseDir.TrimEnd('\') + '\').StartsWith($srcPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         Write-Line '※ 結果の保存先がコピー元の中にあるため、結果のフォルダもコピーされます（-OutputFolder で、コピー元の外を指定してください）'
@@ -893,7 +917,7 @@ try {
     # 隠し・システム属性を、robocopy の後と最後に（中断したときも）コピー先から外す。コピー前の属性に戻す方法だと、
     # 前の実行を途中で止めて残った属性まで覚えてしまうため、外す属性はコピー元で決める。前の実行が強制終了されて
     # 属性が残ったときも直るよう、コピーするものがない日も外す
-    if (-not $ListOnly -and $dstPath -notmatch '^[A-Za-z]:\\$') {
+    if (-not $ListOnly -and $dstPath -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$') {
         try { $hideAttributes = [int]([IO.File]::GetAttributes((ConvertTo-LongPath $srcPath)) -band [IO.FileAttributes]'Hidden, System') } catch { }
     }
 
