@@ -336,7 +336,8 @@ function Expand-ConfigVariable([int]$LineNumber, [string]$Text) {
 # 入力されたパスをフルパスにする。末尾の \ は、ドライブのルート以外は外す
 # （robocopy は "D:\data\" の最後の \" を引用符として読んでしまうため、末尾に \ を残さない）
 function Resolve-FullPath([string]$Text) {
-    $full = ConvertTo-DisplayPath $Text
+    # / で書いた \\?\（//?/C:/…）も外せるよう、先に \ にそろえる（\\?\ が残ると、robocopy に渡す前の確認で止まるため）
+    $full = ConvertTo-DisplayPath ($Text.Replace('/', '\'))
     try {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
         $full = [IO.Path]::GetFullPath($full)
@@ -540,9 +541,11 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 # 変わっても）動く。中身が ASCII だけになるため、cmd.exe がどのコードページで読んでも壊れない
 if ($CreateLauncher) {
     $baseName  = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
+    # \\?\ 付きのパスで起動したときも作れるよう、\\?\ を外してつなぐ（5.1 の Join-Path は \\?\C:\… で例外を出すため）
+    $launchDir = (ConvertTo-DisplayPath $PSScriptRoot).TrimEnd('\')
     $launchers = @(
         [pscustomobject]@{
-            Path     = Join-Path $PSScriptRoot "$baseName.cmd"
+            Path     = "$launchDir\$baseName.cmd"
             Label    = '起動ファイル'
             Lines    = @(
                 '@echo off'
@@ -552,7 +555,7 @@ if ($CreateLauncher) {
             Encoding = [Text.Encoding]::ASCII
         },
         [pscustomobject]@{
-            Path     = Join-Path $PSScriptRoot "$baseName.ini"
+            Path     = "$launchDir\$baseName.ini"
             Label    = '設定ファイルのひな形'
             Lines    = @(
                 '# Backup-Folder の設定ファイル'
@@ -690,6 +693,17 @@ if ($srcText -match '^(\\\\\?\\)?[A-Za-z]:$') { $srcText += '\' }
 if ($dstText -match '^(\\\\\?\\)?[A-Za-z]:$') { $dstText += '\' }
 $srcPath = Resolve-FullPath (Resolve-StartPath $srcText)
 $dstPath = Resolve-FullPath (Resolve-StartPath $dstText)
+
+# robocopy は \\?\ 付きのパスを扱えない（エラー 53 で、英語のメッセージになる）。ドライブ文字のあるボリュームと共有フォルダは、
+# ここまでに \\?\ を外しているので、残っているのはドライブ文字のないボリューム（\\?\Volume{…}\）など
+foreach ($pathItem in @(@('コピー元', $srcPath, 'Source'), @('コピー先', $dstPath, 'Destination'))) {
+    if ($pathItem[1].StartsWith('\\?\')) {
+        Stop-WithError ((@(
+            ('{0}に、\\?\ で始まるパス（ドライブ文字のないボリュームなど）は指定できません（robocopy が扱えないため）: {1}{2}' -f $pathItem[0], $pathItem[1], (Get-ConfigNote $pathItem[2]))
+            'ディスクの管理で、そのボリュームにドライブ文字を割り当てる（または空のフォルダにマウントする）と、そのパスで指定できます'
+        )) -join "`r`n")
+    }
+}
 
 # コピー元は、中を読めるところまで確かめる（共有フォルダは、接続していないと読めない）
 $srcError = $null
