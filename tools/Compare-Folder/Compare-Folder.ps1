@@ -70,7 +70,7 @@
     保存しておいた状態と、今の D:\app を比べます。
 
 .NOTES
-    Compare-Folder 1.0.1
+    Compare-Folder 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -109,7 +109,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion  = '1.0.1'
+$ScriptVersion  = '1.0.2'
 $ScreenRows     = 200       # 画面に表示する違いの件数（保存するときだけ。超えた分はファイルを見てもらう）
 $TimeTolerance  = 2         # 更新日時の違いを同じとみなす秒数（FAT32 や exFAT は 2 秒単位で記録するため）
 $ProgressMs     = 250       # 進捗表示の間隔（ミリ秒）
@@ -146,10 +146,31 @@ function ConvertTo-LongPath([string]$FullPath) {
     return '\\?\' + $FullPath
 }
 
-# 表示・保存用に \\?\ を外す
+# 表示・保存用に \\?\ を外す。\\?\Volume{…}\ は、ドライブ文字（かマウント先のフォルダ）のあるボリュームなら、その形にする
+# （ないボリュームは \\?\ を外さない。外すと相対パスとして扱われるため。調べた結果は覚えておき、ボリュームごとに 1 回だけ問い合わせる）
+$VolumeMountNames = @{}
 function ConvertTo-DisplayPath([string]$FullPath) {
-    if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\Volume{', [StringComparison]::OrdinalIgnoreCase)) {
+        $volumeEnd = $FullPath.IndexOf('}')
+        $volumeRest = if ($volumeEnd -gt 0) { $FullPath.Substring($volumeEnd + 1) } else { 'x' }
+        if ($volumeRest -eq '' -or $volumeRest.StartsWith('\')) {
+            $volumeKey = $FullPath.Substring(0, $volumeEnd + 1)
+            # \\?\Volume{…} だけ（最後の \ なし）は、ボリュームそのもの（デバイス）を指すため、ルートにする
+            if ($volumeRest -eq '') { $volumeRest = '\' }
+            if (-not $script:VolumeMountNames.ContainsKey($volumeKey)) {
+                $mountName = ''
+                try {
+                    $volumeInfo = @(Get-CimInstance -ClassName Win32_Volume -Filter ("DeviceID='{0}\\'" -f $volumeKey.Replace('\', '\\')) -ErrorAction Stop)
+                    if ($volumeInfo.Count -eq 1 -and $volumeInfo[0].Name -and -not ([string]$volumeInfo[0].Name).StartsWith('\\')) { $mountName = ([string]$volumeInfo[0].Name).TrimEnd('\') }
+                } catch { }
+                $script:VolumeMountNames[$volumeKey] = $mountName
+            }
+            if ($script:VolumeMountNames[$volumeKey]) { return $script:VolumeMountNames[$volumeKey] + $volumeRest }
+            return $volumeKey + $volumeRest
+        }
+    }
     return $FullPath
 }
 
@@ -184,7 +205,8 @@ function Get-InnerException([Exception]$Exception) {
 # 例外メッセージに含まれる \\?\ 付きのパスを、表示用のパスに戻す。
 # .NET のメッセージは途中や末尾に改行が入ることがあるため、1 行にまとめる
 function Get-ErrorText([Exception]$Exception) {
-    $text = $Exception.Message.Replace('\\?\UNC\', '\\').Replace('\\?\', '')
+    # \\?\ を外すのは、後ろがドライブ文字のときだけ（\\?\Volume{…}\ から外すと相対パスに見えるため）
+    $text = [regex]::Replace($Exception.Message.Replace('\\?\UNC\', '\\'), '\\\\\?\\(?=[A-Za-z]:)', '')
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
@@ -337,6 +359,39 @@ function Resolve-StartPath([string]$Text) {
     return $Text
 }
 
+# 設定ファイルに書いた相対パスを、設定ファイルのあるフォルダ（BaseDir）から見たフルパスにする。
+# BaseDir が \\?\ 付き（ドライブ文字のないボリュームの \\?\Volume{…}\ など）のときは、GetFullPath が . と .. をたどらないため、
+# 相対パスの部分だけを自分でたどる（BaseDir の部分は書いたとおりのまま。ルートより上には上がらない。ディスクには問い合わせない）。
+# 名前の後ろのピリオドと空白は、GetFullPath と同じく、最後の名前からはすべて、途中の名前からはピリオド 1 つだけを落とす（.. で終わる名前は落とさない）
+function Join-ConfigPath([string]$BaseDir, [string]$Relative) {
+    if (-not $BaseDir.StartsWith('\\?\')) {
+        $joined = $BaseDir.TrimEnd('\') + '\' + $Relative
+        try { $joined = [IO.Path]::GetFullPath($joined) } catch { }
+        return $joined
+    }
+    $root  = [regex]::Match($BaseDir, '(?i)^\\\\\?\\(UNC\\[^\\]+\\[^\\]+|[^\\]+)').Value
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in $BaseDir.Substring($root.Length).Split([char]'\')) { if ($name.Length -gt 0) { $parts.Add($name) } }
+    $names = $Relative.Split([char[]]@('\', '/'))
+    for ($i = 0; $i -lt $names.Length; $i++) {
+        $name = $names[$i]
+        # -eq はソフトハイフンなどを無視して比べるため、序数で比べる
+        if ($name.Length -eq 0 -or [string]::Equals($name, '.', [StringComparison]::Ordinal)) { continue }
+        if ([string]::Equals($name, '..', [StringComparison]::Ordinal)) {
+            if ($parts.Count -gt 0) { $parts.RemoveAt($parts.Count - 1) }
+            continue
+        }
+        if ($i -eq $names.Length - 1) {
+            $name = $name.TrimEnd([char[]]@('.', ' '))
+        } elseif ($name.EndsWith('.', [StringComparison]::Ordinal) -and -not $name.EndsWith('..', [StringComparison]::Ordinal)) {
+            $name = $name.Substring(0, $name.Length - 1)
+        }
+        if ($name.Length -gt 0) { $parts.Add($name) }
+    }
+    if ($parts.Count -eq 0) { return $root + '\' }
+    return $root + '\' + ($parts -join '\')
+}
+
 # %TEMP% などの環境変数を展開する。名前を打ち間違えると %名前% のまま残り、その名前のフォルダに保存してしまうため止める。
 # URL エンコードされたフォルダ名（%E3%81%82 など）を誤って止めないよう、16 進 2 桁の %XX% は対象にしない
 function Expand-ConfigVariable([int]$LineNumber, [string]$Text) {
@@ -352,13 +407,14 @@ function Resolve-FullPath([string]$Text) {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
         $full = [IO.Path]::GetFullPath($full)
     } catch { }
-    if ($full -notmatch '^[A-Za-z]:\\$' -and $full -ne '/') { $full = $full.TrimEnd('\') }
+    if ($full -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$' -and $full -ne '/') { $full = $full.TrimEnd('\') }
     return $full
 }
 
 # 共有フォルダやネットワークドライブを開けないときの案内。管理者として実行しているときは、そのことも添える
 function Get-NetworkHint([string]$FullPath) {
-    $isNetwork = $FullPath.StartsWith('\\')
+    # \\?\ で始まるのは \\?\Volume{…}\ のようなこの PC のボリューム（\\?\UNC\ は、ここに来る前に \\server\share の形にしている）
+    $isNetwork = $FullPath.StartsWith('\\') -and -not $FullPath.StartsWith('\\?\')
     if (-not $isNetwork -and $FullPath -match '^[A-Za-z]:') {
         try { $isNetwork = (New-Object IO.DriveInfo ($FullPath.Substring(0, 2))).DriveType -eq 'Network' } catch { }
         # 管理者として実行していると、通常のユーザーで割り当てたネットワークドライブはドライブごと見えない
@@ -401,7 +457,7 @@ function Assert-Folder([string]$FullPath, [string]$Label, [string]$ConfigName) {
 # 結果の表示用に、引数を必要なときだけ引用符で囲む。"D:\data\" のように最後が \" になると
 # 引用符が閉じなくなるため、最後の \ は 2 つにする
 function Format-Argument([string]$Text) {
-    if ($Text -notmatch "[\s&()^,;=!%'`$]") { return $Text }
+    if ($Text -notmatch "[\s&(){}^,;=!%'`$]") { return $Text }
     # "..." の中の $名前 は PowerShell では変数として展開されるため、' を含まなければ '...' で囲む（コマンドプロンプトでは ' が残るので、$ があるときだけ）
     if ($Text.Contains('$') -and -not $Text.Contains("'")) { return "'" + $Text + "'" }
     if ($Text.EndsWith('\')) { $Text += '\' }
@@ -490,8 +546,7 @@ if ($ConfigFile) {
             $itemValue = Expand-ConfigVariable $lineNumber $itemValue
             # 相対パスは、設定ファイルのあるフォルダを基準にする（タスクスケジューラでは現在のフォルダが System32 になるため）
             if (-not (Test-RootedPath $itemValue)) {
-                $itemValue = $configDir.TrimEnd('\') + '\' + $itemValue
-                try { $itemValue = [IO.Path]::GetFullPath($itemValue) } catch { }
+                $itemValue = Join-ConfigPath $configDir $itemValue
             }
             $configValues[$itemName] = $itemValue
         }
@@ -885,6 +940,9 @@ if (-not $NoSave) {
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     $runPrefix = if ($Snapshot) { 'FolderSnapshot_' } else { 'FolderDiff_' }
     try {
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）。ドライブだけ（C:）はルートにする
+        $baseDir = ConvertTo-DisplayPath $baseDir
+        if ($baseDir -match '^[A-Za-z]:$') { $baseDir += '\' }
         $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }

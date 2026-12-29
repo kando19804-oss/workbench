@@ -62,7 +62,7 @@
     D:\share\営業 から下のフォルダとファイルを調べ、アクセス権に出てくるグループのメンバーも調べます。
 
 .NOTES
-    Get-FolderPermission 1.0.0
+    Get-FolderPermission 1.0.1
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -104,7 +104,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion  = '1.0.0'
+$ScriptVersion  = '1.0.1'
 $ToolTitle      = 'アクセス権一覧'
 $ItemRows       = 20        # 画面に表示するフォルダの数（保存するときだけ。超えた分はファイルを見てもらう）
 $ExampleCount   = 3         # 「確かめたほうがよいところ」に出す例の数
@@ -142,10 +142,31 @@ function ConvertTo-LongPath([string]$FullPath) {
     return '\\?\' + $FullPath
 }
 
-# 表示・保存用に \\?\ を外す
+# 表示・保存用に \\?\ を外す。\\?\Volume{…}\ は、ドライブ文字（かマウント先のフォルダ）のあるボリュームなら、その形にする
+# （ないボリュームは \\?\ を外さない。外すと相対パスとして扱われるため。調べた結果は覚えておき、ボリュームごとに 1 回だけ問い合わせる）
+$VolumeMountNames = @{}
 function ConvertTo-DisplayPath([string]$FullPath) {
-    if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\Volume{', [StringComparison]::OrdinalIgnoreCase)) {
+        $volumeEnd = $FullPath.IndexOf('}')
+        $volumeRest = if ($volumeEnd -gt 0) { $FullPath.Substring($volumeEnd + 1) } else { 'x' }
+        if ($volumeRest -eq '' -or $volumeRest.StartsWith('\')) {
+            $volumeKey = $FullPath.Substring(0, $volumeEnd + 1)
+            # \\?\Volume{…} だけ（最後の \ なし）は、ボリュームそのもの（デバイス）を指すため、ルートにする
+            if ($volumeRest -eq '') { $volumeRest = '\' }
+            if (-not $script:VolumeMountNames.ContainsKey($volumeKey)) {
+                $mountName = ''
+                try {
+                    $volumeInfo = @(Get-CimInstance -ClassName Win32_Volume -Filter ("DeviceID='{0}\\'" -f $volumeKey.Replace('\', '\\')) -ErrorAction Stop)
+                    if ($volumeInfo.Count -eq 1 -and $volumeInfo[0].Name -and -not ([string]$volumeInfo[0].Name).StartsWith('\\')) { $mountName = ([string]$volumeInfo[0].Name).TrimEnd('\') }
+                } catch { }
+                $script:VolumeMountNames[$volumeKey] = $mountName
+            }
+            if ($script:VolumeMountNames[$volumeKey]) { return $script:VolumeMountNames[$volumeKey] + $volumeRest }
+            return $volumeKey + $volumeRest
+        }
+    }
     return $FullPath
 }
 
@@ -176,7 +197,8 @@ function Get-InnerException([Exception]$Exception) {
 # 例外メッセージに含まれる \\?\ 付きのパスを、表示用のパスに戻す。
 # .NET のメッセージは途中や末尾に改行が入ることがあるため、1 行にまとめる
 function Get-ErrorText([Exception]$Exception) {
-    $text = $Exception.Message.Replace('\\?\UNC\', '\\').Replace('\\?\', '')
+    # \\?\ を外すのは、後ろがドライブ文字のときだけ（\\?\Volume{…}\ から外すと相対パスに見えるため）
+    $text = [regex]::Replace($Exception.Message.Replace('\\?\UNC\', '\\'), '\\\\\?\\(?=[A-Za-z]:)', '')
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
@@ -285,7 +307,7 @@ function Resolve-FullPath([string]$Text) {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($full)
         $full = [IO.Path]::GetFullPath($full)
     } catch { }
-    if ($full -notmatch '^[A-Za-z]:\\$' -and $full -ne '/') { $full = $full.TrimEnd('\') }
+    if ($full -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$' -and $full -ne '/') { $full = $full.TrimEnd('\') }
     return $full
 }
 
@@ -298,7 +320,8 @@ function Expand-PathText([string]$Text) {
 
 # 共有フォルダやネットワークドライブを開けないときの案内。管理者として実行しているときは、そのことも添える
 function Get-NetworkHint([string]$FullPath) {
-    $isNetwork = $FullPath.StartsWith('\\')
+    # \\?\ で始まるのは \\?\Volume{…}\ のようなこの PC のボリューム（\\?\UNC\ は、ここに来る前に \\server\share の形にしている）
+    $isNetwork = $FullPath.StartsWith('\\') -and -not $FullPath.StartsWith('\\?\')
     if (-not $isNetwork -and $FullPath -match '^[A-Za-z]:') {
         try { $isNetwork = ([IO.DriveInfo]::new($FullPath.Substring(0, 2))).DriveType -eq 'Network' } catch { }
         # 管理者として実行していると、通常のユーザーで割り当てたネットワークドライブはドライブごと見えない
@@ -417,6 +440,8 @@ if ($PSBoundParameters.ContainsKey('Depth')) {
 # 相対パスの先頭の \ と .\ は「直下から」の意味なので外す
 $excludeRules = @(
     foreach ($text in (Get-ListText $Exclude '-Exclude')) {
+        # \\?\ 付きの書き方は、比べる相手（調べたパスの表示の形）にそろえる
+        if ($text.StartsWith('\\?\')) { $text = ConvertTo-DisplayPath $text }
         $text = $text.TrimEnd('\')
         if (-not $text) { continue }
         if ($text -match '^([A-Za-z]:\\|\\\\)') {
@@ -1619,7 +1644,8 @@ if ($rootTexts.Count -eq 0) {
         try { $real = ConvertTo-DisplayPath ([WbFolderPermNative]::GetFinalPath($rootLong)).TrimEnd('\') } catch { }
         if ($real -match '^[A-Za-z]:$') { $real += '\' }
         Assert-AclVolume $real $rootFull
-        if ($real -match '^\\\\([^\\]+)\\([^\\]+)(\\.*)?$') {
+        # \\?\ で始まるのは、ドライブ文字のないこの PC のボリューム（\\?\Volume{…}\）。共有フォルダではない
+        if (-not $real.StartsWith('\\?\') -and $real -match '^\\\\([^\\]+)\\([^\\]+)(\\.*)?$') {
             # 共有フォルダ（ネットワークドライブを含む）。名前は、サーバーに問い合わせる
             $server = $Matches[1]
             $shareName = $Matches[2]
@@ -1710,6 +1736,9 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）。ドライブだけ（C:）はルートにする
+        $baseDir = ConvertTo-DisplayPath $baseDir
+        if ($baseDir -match '^[A-Za-z]:$') { $baseDir += '\' }
         $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
         # \\?\ 付きのパスでは末尾のピリオドや空白が残るため、先に通常の書き方で整える（260 文字を超えると例外になるので、そのときはそのまま）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
@@ -1820,7 +1849,8 @@ function Get-RootExpected($Target) {
     $cut = $full.LastIndexOf('\')
     if ($cut -le 0) { return $null }
     $parent = $full.Substring(0, $cut)
-    if ($parent -match '^[A-Za-z]:$') { $parent += '\' }
+    # ドライブとボリュームのルートは \ を付ける（\\?\Volume{…} だけでは、ボリュームそのもの（デバイス）のアクセス権を読んでしまう）
+    if ($parent -match '^[A-Za-z]:$' -or $parent -match '^\\\\\?\\Volume\{[^\\]+\}$') { $parent += '\' }
     $parentSecurity = [WbFolderPermNative]::ReadSecurity((ConvertTo-LongPath $parent))
     if ($parentSecurity.Error -ne 0) { return $null }
     return [WbFolderPermNative]::ExpectedFor($parentSecurity.Descriptor, $true)

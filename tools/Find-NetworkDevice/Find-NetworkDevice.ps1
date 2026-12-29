@@ -40,7 +40,7 @@
     指定した範囲の機器を探します。
 
 .NOTES
-    Find-NetworkDevice 1.0.1
+    Find-NetworkDevice 1.0.2
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -68,7 +68,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion  = '1.0.1'
+$ScriptVersion  = '1.0.2'
 $MaxAuto        = 1024    # 自動で決めた範囲の上限（1 つのネットワークあたり）
 $MaxManual      = 4096    # -Range で指定した範囲の上限（合計）
 $Parallel       = 64      # 同時に送る ping の数
@@ -105,6 +105,34 @@ function ConvertTo-LongPath([string]$FullPath) {
     return '\\?\' + $FullPath
 }
 
+# 表示・保存用に \\?\ を外す。\\?\Volume{…}\ は、ドライブ文字（かマウント先のフォルダ）のあるボリュームなら、その形にする
+# （ないボリュームは \\?\ を外さない。外すと相対パスとして扱われるため。調べた結果は覚えておき、ボリュームごとに 1 回だけ問い合わせる）
+$VolumeMountNames = @{}
+function ConvertTo-DisplayPath([string]$FullPath) {
+    if ($FullPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\Volume{', [StringComparison]::OrdinalIgnoreCase)) {
+        $volumeEnd = $FullPath.IndexOf('}')
+        $volumeRest = if ($volumeEnd -gt 0) { $FullPath.Substring($volumeEnd + 1) } else { 'x' }
+        if ($volumeRest -eq '' -or $volumeRest.StartsWith('\')) {
+            $volumeKey = $FullPath.Substring(0, $volumeEnd + 1)
+            # \\?\Volume{…} だけ（最後の \ なし）は、ボリュームそのもの（デバイス）を指すため、ルートにする
+            if ($volumeRest -eq '') { $volumeRest = '\' }
+            if (-not $script:VolumeMountNames.ContainsKey($volumeKey)) {
+                $mountName = ''
+                try {
+                    $volumeInfo = @(Get-CimInstance -ClassName Win32_Volume -Filter ("DeviceID='{0}\\'" -f $volumeKey.Replace('\', '\\')) -ErrorAction Stop)
+                    if ($volumeInfo.Count -eq 1 -and $volumeInfo[0].Name -and -not ([string]$volumeInfo[0].Name).StartsWith('\\')) { $mountName = ([string]$volumeInfo[0].Name).TrimEnd('\') }
+                } catch { }
+                $script:VolumeMountNames[$volumeKey] = $mountName
+            }
+            if ($script:VolumeMountNames[$volumeKey]) { return $script:VolumeMountNames[$volumeKey] + $volumeRest }
+            return $volumeKey + $volumeRest
+        }
+    }
+    return $FullPath
+}
+
 # 日付や数値の区切り文字が、OS の地域設定によって変わらないようにする
 function Format-Invariant([string]$Format) {
     return [string]::Format($Invariant, $Format, [object[]]$args)
@@ -127,7 +155,8 @@ function Get-InnerException([Exception]$Exception) {
 # 例外メッセージに含まれる \\?\ 付きのパスを、表示用のパスに戻す。
 # .NET のメッセージは途中や末尾に改行が入ることがあるため、1 行にまとめる
 function Get-ErrorText([Exception]$Exception) {
-    $text = $Exception.Message.Replace('\\?\UNC\', '\\').Replace('\\?\', '')
+    # \\?\ を外すのは、後ろがドライブ文字のときだけ（\\?\Volume{…}\ から外すと相対パスに見えるため）
+    $text = [regex]::Replace($Exception.Message.Replace('\\?\UNC\', '\\'), '\\\\\?\\(?=[A-Za-z]:)', '')
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
@@ -468,6 +497,9 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）。ドライブだけ（C:）はルートにする
+        $baseDir = ConvertTo-DisplayPath $baseDir
+        if ($baseDir -match '^[A-Za-z]:$') { $baseDir += '\' }
         $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
         $runName = Format-Invariant 'NetworkDevice_{0}_{1:yyyyMMdd_HHmmss}' $machineName $startTime

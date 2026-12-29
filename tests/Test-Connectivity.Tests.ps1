@@ -280,7 +280,7 @@ try {
     Assert-Equal '名前解決失敗: 詳細に理由' ((Get-Row $x 4).'詳細'.StartsWith('名前解決: ')) 'True'
     Assert-Equal 'ホストは ="..." の形' ('{0}|{1}' -f (Get-Row $x 1).'ホスト', (Get-Row $x 4).'ホスト') '="localhost"|="wbtest-no-such-host.invalid"'
     Assert-Equal '確認日時の形' ((Get-Row $x 1).'確認日時' -match '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}$') 'True'
-    Assert-Equal 'summary の 1 行目' $x.Lines[0] '疎通一括確認 (Test-Connectivity 1.0.2)'
+    Assert-Equal 'summary の 1 行目' $x.Lines[0] '疎通一括確認 (Test-Connectivity 1.0.3)'
     # 7.7 は -NoTypeInformation に「廃止された」と英語の警告を出し、CSV を保存するたびに表示していた（1.0.2 で直した）
     Assert-Equal 'CSV を保存しても警告を出さない（7.7 の -NoTypeInformation）' ($run.Log -match 'NoTypeInformation|廃止|obsolete') 'False'
     Assert-Equal 'summary の 2 行目（実行元）' $x.Lines[1].StartsWith(('実行元: {0}（' -f [Environment]::MachineName)) 'True'
@@ -814,6 +814,206 @@ try {
         Assert-Equal 'fi-FI でも results.csv の日時は yyyy/MM/dd HH:mm:ss' ((Get-Row $x 1).'確認日時' -match '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}$') 'True'
     } else {
         Write-Skip '地域設定' 'fi-FI に切り替えられなかったため'
+    }
+
+    Write-Section '1.0.3: \\?\ 付きのパス（\\?\C:\… と \\?\Volume{…}\…）'
+    # 5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、-OutputFolder \\?\C:\… に保存できなかった（英語の理由の警告か、止まる）。
+    # \\?\Volume{…}\ は \\?\ を外して相対パスにしていたため、入力は現在のフォルダの下を探して「見つかりません」になり、保存先は現在のフォルダの下に作っていた。
+    # 試す書き方は 3 つ。p は \\?\C:\…、v は \\?\Volume{…}\…（表示はドライブ文字の形にする）、n はドライブ文字のないボリュームに見立てたもの
+    # （ConvertTo-DisplayPath が Win32_Volume を引けないようにしたツールのコピーで動かす。\\?\Volume{…}\ の形のまま最後まで扱う）
+    $pxRoot = Join-Path $workRoot 'prefix'
+    [void][IO.Directory]::CreateDirectory($pxRoot)
+    $pxTool = $tool
+    $pxKinds = @('p', 'v', 'n')   # 試す書き方（ツールごとの部分で減らす。robocopy は \\?\Volume{…}\ の形を受け付けないので、Backup-Folder のコピー元とコピー先は n を試さない）
+    $pxBaseCode = ''
+    $pxDrive = $workRoot.Substring(0, 3)
+    $pxNoLetter = @{}
+    $pxNoLetterExtra = @()   # n のコピーで、ほかにも書き換えるところ（ツールごとの部分で入れる。[書き換える前, 書き換えた後] の組）
+    $pxVolume = ''
+    try { $pxVolume = ((& mountvol.exe $pxDrive /L) | Out-String).Trim() } catch { }
+    if ($pxVolume -notmatch '^\\\\\?\\Volume\{[0-9A-Fa-f-]+\}\\$') { $pxVolume = '' }
+    function ConvertTo-PrefixPath([string]$Kind, [string]$Path) {
+        if ($Kind -eq 'p') { return '\\?\' + $Path }
+        return $pxVolume + $Path.Substring(3)
+    }
+    function Get-PrefixLabel([string]$Kind) {
+        if ($Kind -eq 'p') { return '\\?\C:\…' }
+        if ($Kind -eq 'v') { return '\\?\Volume{…}' }
+        return 'ドライブ文字のない \\?\Volume{…}'
+    }
+    # 画面や結果に出るはずの形（n だけは \\?\Volume{…}\ の形のまま）
+    function ConvertTo-PrefixShown([string]$Kind, [string]$Text) {
+        if ($Kind -eq 'n') { return $Text.Replace($pxDrive, $pxVolume) }
+        return $Text
+    }
+    # その書き方で動かすツール（n は、Win32_Volume を引けないようにしたコピー）
+    function Get-PrefixTool([string]$Kind) {
+        if ($Kind -ne 'n') { return $pxTool }
+        if (-not $pxNoLetter.ContainsKey($pxTool)) {
+            $copy = Join-Path $pxRoot ('noletter{0}\{1}' -f $pxNoLetter.Count, (Split-Path -Leaf $pxTool))
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $copy))
+            $text = [IO.File]::ReadAllText($pxTool)
+            $from = 'Get-CimInstance -ClassName Win32_Volume -Filter'
+            if (([regex]::Matches($text, [regex]::Escape($from))).Count -ne 1) { throw ('Win32_Volume の問い合わせが 1 か所ではありません: {0}' -f $pxTool) }
+            $text = $text.Replace($from, 'Get-CimInstance -ClassName Win32_WbTestNoVolume -Filter')
+            foreach ($pair in $pxNoLetterExtra) {
+                if (([regex]::Matches($text, [regex]::Escape($pair[0]))).Count -ne 1) { throw ('書き換えるところが 1 か所ではありません: {0}' -f $pair[0]) }
+                $text = $text.Replace($pair[0], $pair[1])
+            }
+            [IO.File]::WriteAllText($copy, $text, (New-Object Text.UTF8Encoding $true))
+            $pxNoLetter[$pxTool] = $copy
+        }
+        return $pxNoLetter[$pxTool]
+    }
+    # 空のフォルダを現在のフォルダにしてツールを動かす（Cwd は、現在のフォルダにできたものの数）
+    function Invoke-PrefixCase([string]$Name, [string[]]$ToolArgs, [string]$ToolPath = $pxTool) {
+        $cwd = Join-Path $pxRoot "cwd\$Name"
+        [void][IO.Directory]::CreateDirectory($cwd)
+        Push-Location -LiteralPath $cwd
+        try {
+            $log  = ConvertTo-FlatText ((@('' | & $Exe -NoProfile -ExecutionPolicy Bypass -File $ToolPath @ToolArgs 2>&1) | ForEach-Object { "$_" }) -join "`n")
+            $code = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+        [pscustomobject]@{ Code = $code; Log = $log; Cwd = @(Get-ChildItem -LiteralPath $cwd -Force).Count }
+    }
+    function Get-PrefixCount([string]$OutDir) { @(Get-ChildItem -LiteralPath $OutDir -Force -ErrorAction SilentlyContinue).Count }
+    # 保存先にできた結果のフォルダの CSV をつないだもの（名前の順。summary.txt は日時を含むので入れない。
+    # エラーの文などに入る結果のフォルダのパスは、実行ごとに違うので置き換える）
+    function Get-PrefixCsv([string]$OutDir, [string]$Filter = '*.csv') {
+        $runDirs = @(Get-ChildItem -LiteralPath $OutDir -Directory -Force -ErrorAction SilentlyContinue)
+        if ($runDirs.Count -ne 1) { return ('(結果のフォルダが {0} 個)' -f $runDirs.Count) }
+        $runText = $runDirs[0].FullName
+        $parts = @(Get-ChildItem -LiteralPath $runText -Filter $Filter -File | Sort-Object Name | ForEach-Object {
+            $_.Name + ':' + [IO.File]::ReadAllText($_.FullName).Replace((ConvertTo-PrefixShown 'n' $runText), '<結果のフォルダ>').Replace($runText, '<結果のフォルダ>')
+        })
+        return ($parts -join "`n")
+    }
+    # 2 つの結果の CSV が同じか（n の結果は \\?\Volume{…}\ の形で書くので、ドライブの形に戻してから比べる）
+    function Test-SameCsv([string]$Kind, [string]$First, [string]$Second) {
+        $text = Get-PrefixCsv $First
+        if ($Kind -eq 'n') { $text = $text.Replace($pxVolume, $pxDrive) }
+        [string]::Equals($text, (Get-PrefixCsv $Second), [StringComparison]::Ordinal)
+    }
+    # -OutputFolder を \\?\ なし・p・v・n で指定し、同じ終了コード（・同じ CSV）で保存先に保存すること。表示に \\?\ を残さない（n は Volume の形のまま）
+    function Test-PrefixOutput([string[]]$ToolArgs, [switch]$NoCsv) {
+        $baseOut = "$pxRoot\out_base"
+        $base = Invoke-PrefixCase 'out_base' ($ToolArgs + @('-OutputFolder', $baseOut))
+        $script:pxBaseCode = "$($base.Code)"
+        Assert-Equal '\\?\ なしの -OutputFolder（比べる基準）' ('{0}/{1}/{2}' -f (Get-PrefixCount $baseOut), $base.Log.Contains("保存先: $baseOut\"), $base.Log.Contains('\\?\')) '1/True/False'
+        foreach ($kind in $pxKinds) {
+            $kindText = Get-PrefixLabel $kind
+            if ($kind -ne 'p' -and -not $pxVolume) { Write-Skip "$kindText の -OutputFolder" 'ボリュームの名前を取れないため'; continue }
+            $out = "$pxRoot\out_$kind"
+            $run = Invoke-PrefixCase "out_$kind" ($ToolArgs + @('-OutputFolder', (ConvertTo-PrefixPath $kind $out))) (Get-PrefixTool $kind)
+            $sameCsv = $NoCsv -or (Test-SameCsv $kind $out $baseOut)
+            Assert-Equal "$kindText の -OutputFolder（現在のフォルダに作らない）" ('{0}/{1}/{2}/{3}/{4}/{5}' -f $run.Code, (Get-PrefixCount $out), $run.Cwd, $run.Log.Contains('保存先: ' + (ConvertTo-PrefixShown $kind $out) + '\'), $run.Log.Contains('\\?\'), $sameCsv) ('{0}/1/0/True/{1}/True' -f $base.Code, ($kind -eq 'n'))
+        }
+    }
+    # 入力のパスを p・v・n で指定し、\\?\ なしと同じ終了コード（・同じ CSV）になること。表示はドライブ文字の形（n は Volume の形のまま）。
+    # MakeArgs は、パスの書き方を変える scriptblock を受け取って引数を返す。Shown は画面に出るはずの文字（\\?\ なしのとき）
+    function Test-PrefixInput([string]$Key, [string]$Label, [scriptblock]$MakeArgs, [string]$Shown, [switch]$NoCsv) {
+        $baseOut = "$pxRoot\in_${Key}_base"
+        $base = Invoke-PrefixCase "in_${Key}_base" ((& $MakeArgs { param([string]$Path) $Path }) + @('-OutputFolder', $baseOut))
+        Assert-Equal "\\?\ なしの $Label（比べる基準）" ('{0}/{1}' -f $base.Log.Contains($Shown), $base.Log.Contains('\\?\')) 'True/False'
+        foreach ($kind in $pxKinds) {
+            $kindText = Get-PrefixLabel $kind
+            if ($kind -ne 'p' -and -not $pxVolume) { Write-Skip "$kindText の $Label" 'ボリュームの名前を取れないため'; continue }
+            $convert = if ($kind -eq 'p') { { param([string]$Path) '\\?\' + $Path } } else { { param([string]$Path) $pxVolume + $Path.Substring(3) } }
+            $out = "$pxRoot\in_${Key}_$kind"
+            $run = Invoke-PrefixCase "in_${Key}_$kind" ((& $MakeArgs $convert) + @('-OutputFolder', $out)) (Get-PrefixTool $kind)
+            $sameCsv = $NoCsv -or (Test-SameCsv $kind $out $baseOut)
+            # n で \\?\ が出るのは、確かめる文字にパスが入っているときだけ（パスを出さないツールもある）
+            $expectPrefix = $kind -eq 'n' -and (ConvertTo-PrefixShown 'n' $Shown) -ne $Shown
+            Assert-Equal "$kindText の $Label" ('{0}/{1}/{2}/{3}/{4}' -f $run.Code, $run.Cwd, $run.Log.Contains((ConvertTo-PrefixShown $kind $Shown)), $run.Log.Contains('\\?\'), $sameCsv) ('{0}/0/True/{1}/True' -f $base.Code, $expectPrefix)
+        }
+    }
+    # 設定ファイルを p・v・n で指定する。中の相対パスは、設定ファイルのフォルダから見る。.. と . を通り、最後にピリオドを付けた書き方（..\cfg_p\.\out.）にする（名前の後ろのピリオドは落とす）
+    # （ドライブ文字のないボリュームは \\?\ の形のまま扱うため、GetFullPath が . と .. をたどらず、保存先に書き込めなかった）
+    function Test-PrefixConfig([string[]]$ToolArgs, [string[]]$ConfigLines = @()) {
+        foreach ($kind in $pxKinds) {
+            $kindText = Get-PrefixLabel $kind
+            if ($kind -ne 'p' -and -not $pxVolume) { Write-Skip "$kindText の -ConfigFile" 'ボリュームの名前を取れないため'; continue }
+            $cfgDir = "$pxRoot\cfg_$kind"
+            [void][IO.Directory]::CreateDirectory($cfgDir)
+            $outLine = 'OutputFolder = ..\cfg_{0}\.\out.' -f $kind
+            [IO.File]::WriteAllLines("$cfgDir\settings.ini", [string[]](@('# \\?\ 付きのパスで指定する設定ファイル', $outLine) + $ConfigLines), (New-Object Text.UTF8Encoding $true))
+            $run = Invoke-PrefixCase "cfg_$kind" ($ToolArgs + @('-ConfigFile', (ConvertTo-PrefixPath $kind "$cfgDir\settings.ini"))) (Get-PrefixTool $kind)
+            Assert-Equal "$kindText の -ConfigFile（中の相対パスは設定ファイルのフォルダから）" ('{0}/{1}/{2}/{3}/{4}' -f $run.Code, (Get-PrefixCount "$cfgDir\out"), $run.Cwd, $run.Log.Contains('設定ファイル: ' + (ConvertTo-PrefixShown $kind "$cfgDir\settings.ini")), $run.Log.Contains('\\?\')) ('{0}/1/0/True/{1}' -f $pxBaseCode, ($kind -eq 'n'))
+        }
+        # 相対パスの名前の後ろのピリオドと空白を、\\?\ なしのとき（GetFullPath）と同じに扱うこと（ツールから関数を切り出して比べる）。
+        # \\?\ 付きの分岐で、途中の名前の後ろの空白まで落としていた（同じ設定ファイルでも、置いたボリュームで保存先の名前が変わった）
+        $fnAst = [Management.Automation.Language.Parser]::ParseFile($pxTool, [ref]$null, [ref]$null).Find({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq 'Join-ConfigPath' }, $true)
+        if (-not $fnAst) { Assert-Equal 'Join-ConfigPath を切り出せる' 'False' 'True'; return }
+        . ([scriptblock]::Create($fnAst.Extent.Text))
+        $jcBase  = 'C:\wbtest-base\cfg'   # ディスクに問い合わせない（~ を含まない）パス
+        $jcNames = [System.Collections.Generic.List[string]]::new()
+        foreach ($len in 1..3) {
+            for ($k = 0; $k -lt [Math]::Pow(3, $len); $k++) {
+                $name = ''; $rest = $k
+                for ($j = 0; $j -lt $len; $j++) { $name += @('a', '.', ' ')[$rest % 3]; $rest = [Math]::Floor($rest / 3) }
+                $jcNames.Add($name)
+            }
+        }
+        foreach ($name in ('..' + [char]0xAD), [string][char]0xAD, 'x..', 'x...', '..x.') { $jcNames.Add($name) }
+        $jcDiff = @()
+        foreach ($name in $jcNames) {
+            foreach ($form in '{0}', '{0}\x', '{0}\', 'a\{0}\x', 'a/{0}/x') {
+                $rel = $form -f $name
+                $expected = ([IO.Path]::GetFullPath("$jcBase\$rel")) -replace '(?<!:)\\$', ''
+                $actual   = ((Join-ConfigPath ('\\?\' + $jcBase) $rel) -replace '^\\\\\?\\', '') -replace '(?<!:)\\$', ''
+                if (-not [string]::Equals($expected, $actual, [StringComparison]::Ordinal)) { $jcDiff += ('[{0}] {1} / {2}' -f $rel, $expected, $actual).Replace([string][char]0xAD, '<U+00AD>') }
+            }
+        }
+        Assert-Equal ('設定ファイルの相対パスの名前の後ろのピリオドと空白（\\?\ なしと同じ。{0} とおり）' -f ($jcNames.Count * 5)) ('{0} {1}' -f $jcDiff.Count, ($jcDiff | Select-Object -First 1)).Trim() '0'
+    }
+    # -Exclude に p・v・n のフルパスを書いても、\\?\ なしで書いたときと同じものを除くこと。Marker は、除かないときだけ MarkerFile（CSV の名前）に出る文字
+    function Test-PrefixExclude([string[]]$ToolArgs, [string]$Excluded, [string]$Marker, [string]$MarkerFile = '*.csv') {
+        $noneOut  = "$pxRoot\ex_none"
+        $plainOut = "$pxRoot\ex_plain"
+        [void](Invoke-PrefixCase 'ex_none' ($ToolArgs + @('-OutputFolder', $noneOut)))
+        $plain = Invoke-PrefixCase 'ex_plain' ($ToolArgs + @('-Exclude', $Excluded, '-OutputFolder', $plainOut))
+        Assert-Equal '-Exclude のフルパス（比べる基準。除かないときは結果に出る）' ('{0}/{1}' -f (Get-PrefixCsv $noneOut $MarkerFile).Contains($Marker), (Get-PrefixCsv $plainOut $MarkerFile).Contains($Marker)) 'True/False'
+        foreach ($kind in $pxKinds) {
+            $kindText = Get-PrefixLabel $kind
+            if ($kind -ne 'p' -and -not $pxVolume) { Write-Skip "$kindText の -Exclude" 'ボリュームの名前を取れないため'; continue }
+            $out = "$pxRoot\ex_$kind"
+            # n は、調べるパスも同じ書き方にする（除外は、調べたパスの表示の形と比べるため）
+            $runArgs = if ($kind -eq 'n') { @($ToolArgs | ForEach-Object { if ($_.StartsWith($pxDrive)) { ConvertTo-PrefixPath 'n' $_ } else { $_ } }) } else { $ToolArgs }
+            $run = Invoke-PrefixCase "ex_$kind" ($runArgs + @('-Exclude', (ConvertTo-PrefixPath $kind $Excluded), '-OutputFolder', $out)) (Get-PrefixTool $kind)
+            Assert-Equal "$kindText の -Exclude" ('{0}/{1}/{2}/{3}' -f $run.Code, (Test-SameCsv $kind $out $plainOut), $run.Log.Contains((ConvertTo-PrefixShown $kind $Excluded)), $run.Log.Contains('\\?\')) ('{0}/True/True/{1}' -f $plain.Code, ($kind -eq 'n'))
+        }
+    }
+    # 見つからないパス（v・n）に、共有フォルダの案内を出さない（\\ で始まるので共有フォルダと見ていた）
+    function Test-PrefixMissing([scriptblock]$MakeArgs, [string]$Missing) {
+        foreach ($kind in 'v', 'n') {
+            $kindText = Get-PrefixLabel $kind
+            if (-not $pxVolume) { Write-Skip "見つからない $kindText" 'ボリュームの名前を取れないため'; continue }
+            $run = Invoke-PrefixCase "missing_$kind" (& $MakeArgs (ConvertTo-PrefixPath $kind $Missing)) (Get-PrefixTool $kind)
+            Assert-Equal "見つからない $kindText`: 共有フォルダの案内を出さない" ('{0}/{1}/{2}' -f $run.Code, $run.Log.Contains((ConvertTo-PrefixShown $kind $Missing)), $run.Log.Contains('共有フォルダのときは')) '1/True/False'
+        }
+    }
+    # 調べるデータ（hello の行を含むファイルと、同じ中身のファイル）
+    $pxIn  = Join-Path $pxRoot 'in'
+    $pxIn2 = Join-Path $pxRoot 'in2'
+    foreach ($dir in $pxIn, $pxIn2, "$pxIn\skipdir") { [void][IO.Directory]::CreateDirectory($dir) }
+    [IO.File]::WriteAllText("$pxIn\a.txt", "hello`r`nworld`r`n")
+    [IO.File]::WriteAllText("$pxIn\b.txt", "hello`r`nworld`r`n")
+    [IO.File]::WriteAllText("$pxIn\skipdir\skipme.txt", "hello`r`nworld`r`n")
+    [IO.File]::WriteAllText("$pxIn2\a.txt", "hello`r`nworld`r`n")
+    $pxTarget = "127.0.0.1:$port4"
+    [IO.File]::WriteAllText("$pxRoot\tc-list.csv", "ホスト,ポート,メモ`r`n127.0.0.1,$port4,テスト`r`n", (New-Object Text.UTF8Encoding $true))
+    Test-PrefixOutput @('-Target', $pxTarget) -NoCsv
+    Test-PrefixInput 'list' '-List' { param($c) @('-List', (& $c "$pxRoot\tc-list.csv")) } "$pxRoot\tc-list.csv" -NoCsv
+    Test-PrefixConfig @('-Target', $pxTarget)
+    foreach ($kind in 'p', 'v') {
+        $kindText = Get-PrefixLabel $kind
+        if ($kind -eq 'v' -and -not $pxVolume) { Write-Skip "$kindText の -NewList" 'ボリュームの名前を取れないため'; continue }
+        $newFile = "$pxRoot\new_$kind\targets.csv"
+        [void][IO.Directory]::CreateDirectory("$pxRoot\new_$kind")
+        $run = Invoke-PrefixCase "new_$kind" @('-NewList', (ConvertTo-PrefixPath $kind $newFile))
+        Assert-Equal "$kindText の -NewList（現在のフォルダに作らない）" ('{0}/{1}/{2}/{3}/{4}' -f $run.Code, [IO.File]::Exists($newFile), $run.Cwd, $run.Log.Contains("ひな形を作りました: $newFile"), $run.Log.Contains('\\?\')) '0/True/0/True/False'
     }
 } finally {
     # 待ち受けを止め、アクセス拒否を戻してから消す

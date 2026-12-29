@@ -126,7 +126,7 @@ powershell -ExecutionPolicy Bypass -File .\Compare-SystemState.ps1 -Reference .\
 `-Snapshot` で保存したときは、次のように表示します。
 
 ```
-作業前後スナップショット比較 (Compare-SystemState 1.0.1)
+作業前後スナップショット比較 (Compare-SystemState 1.0.2)
 スナップショットを保存します
 SERVER01   2026-11-03 22:00:00   管理者: はい
 
@@ -147,7 +147,7 @@ powershell -ExecutionPolicy Bypass -File C:\tools\Compare-SystemState.ps1 -Refer
 比べたときは、次のように表示します。
 
 ```
-作業前後スナップショット比較 (Compare-SystemState 1.0.1)
+作業前後スナップショット比較 (Compare-SystemState 1.0.2)
 基準: SERVER01 2026-11-03 22:00:00（管理者: はい）  C:\tools\SystemSnapshot_SERVER01_20261103_220000
 比較: 今の状態 SERVER01 2026-11-03 23:30:00（管理者: はい）
 再起動: あり（基準 2026-10-28 08:01:00 → 比較 2026-11-03 23:05:00）

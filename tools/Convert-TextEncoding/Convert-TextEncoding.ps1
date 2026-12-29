@@ -58,7 +58,7 @@
     UTF-8（BOM あり）・改行 CRLF にそろえます（確認してから変換します）。
 
 .NOTES
-    Convert-TextEncoding 1.0.2
+    Convert-TextEncoding 1.0.3
     Copyright (c) 2026 結進舎
     Released under the MIT License.
     https://github.com/kando19804-oss/workbench/blob/main/LICENSE
@@ -96,7 +96,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$ScriptVersion = '1.0.2'
+$ScriptVersion = '1.0.3'
 $ScreenRows    = 200      # 画面に表示するファイルの件数（保存するときだけ。超えた分はファイルを見てもらう）
 $LargeBytes    = 100MB    # これを超えるファイルは、先頭だけで判定して変換しない
 $SniffBytes    = 1MB      # 大きなファイルの判定に読む長さ
@@ -149,10 +149,31 @@ function ConvertTo-LongPath([string]$FullPath) {
     return '\\?\' + $FullPath
 }
 
-# 表示・保存用に \\?\ を外す
+# 表示・保存用に \\?\ を外す。\\?\Volume{…}\ は、ドライブ文字（かマウント先のフォルダ）のあるボリュームなら、その形にする
+# （ないボリュームは \\?\ を外さない。外すと相対パスとして扱われるため。調べた結果は覚えておき、ボリュームごとに 1 回だけ問い合わせる）
+$VolumeMountNames = @{}
 function ConvertTo-DisplayPath([string]$FullPath) {
-    if ($FullPath.StartsWith('\\?\UNC\')) { return '\\' + $FullPath.Substring(8) }
-    if ($FullPath.StartsWith('\\?\')) { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) { return '\\' + $FullPath.Substring(8) }
+    if ($FullPath.StartsWith('\\?\') -and $FullPath.Length -ge 6 -and $FullPath[5] -eq ':') { return $FullPath.Substring(4) }
+    if ($FullPath.StartsWith('\\?\Volume{', [StringComparison]::OrdinalIgnoreCase)) {
+        $volumeEnd = $FullPath.IndexOf('}')
+        $volumeRest = if ($volumeEnd -gt 0) { $FullPath.Substring($volumeEnd + 1) } else { 'x' }
+        if ($volumeRest -eq '' -or $volumeRest.StartsWith('\')) {
+            $volumeKey = $FullPath.Substring(0, $volumeEnd + 1)
+            # \\?\Volume{…} だけ（最後の \ なし）は、ボリュームそのもの（デバイス）を指すため、ルートにする
+            if ($volumeRest -eq '') { $volumeRest = '\' }
+            if (-not $script:VolumeMountNames.ContainsKey($volumeKey)) {
+                $mountName = ''
+                try {
+                    $volumeInfo = @(Get-CimInstance -ClassName Win32_Volume -Filter ("DeviceID='{0}\\'" -f $volumeKey.Replace('\', '\\')) -ErrorAction Stop)
+                    if ($volumeInfo.Count -eq 1 -and $volumeInfo[0].Name -and -not ([string]$volumeInfo[0].Name).StartsWith('\\')) { $mountName = ([string]$volumeInfo[0].Name).TrimEnd('\') }
+                } catch { }
+                $script:VolumeMountNames[$volumeKey] = $mountName
+            }
+            if ($script:VolumeMountNames[$volumeKey]) { return $script:VolumeMountNames[$volumeKey] + $volumeRest }
+            return $volumeKey + $volumeRest
+        }
+    }
     return $FullPath
 }
 
@@ -187,7 +208,8 @@ function Get-InnerException([Exception]$Exception) {
 # 例外メッセージに含まれる \\?\ 付きのパスを、表示用のパスに戻す。
 # .NET のメッセージは途中や末尾に改行が入ることがあるため、1 行にまとめる
 function Get-ErrorText([Exception]$Exception) {
-    $text = $Exception.Message.Replace('\\?\UNC\', '\\').Replace('\\?\', '')
+    # \\?\ を外すのは、後ろがドライブ文字のときだけ（\\?\Volume{…}\ から外すと相対パスに見えるため）
+    $text = [regex]::Replace($Exception.Message.Replace('\\?\UNC\', '\\'), '\\\\\?\\(?=[A-Za-z]:)', '')
     return ($text -replace '\s*[\r\n]+\s*', ' ').Trim()
 }
 
@@ -525,7 +547,7 @@ try {
     $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($target)
     $target = [IO.Path]::GetFullPath($target)
 } catch { }
-if ($target -notmatch '^[A-Za-z]:\\$' -and $target -ne '/') { $target = $target.TrimEnd('\') }
+if ($target -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$' -and $target -ne '/') { $target = $target.TrimEnd('\') }
 $targetIsFile = $false
 try { $targetIsFile = [IO.File]::Exists((ConvertTo-LongPath $target)) } catch { }
 $targetIsDir = $false
@@ -543,7 +565,9 @@ $filterLabel = if ($Filter) { $filterTexts -join ', ' } else { '既定の拡張�
 $excludeRules = @(
     foreach ($text in (Split-List $Exclude)) {
         if ($text.Contains('"')) { Stop-WithQuoteError '-Exclude' $text }
-        if ($text -notmatch '^[A-Za-z]:\\$') { $text = $text.TrimEnd('\') }
+        # \\?\ 付きの書き方は、比べる相手（調べたパスの表示の形）にそろえる
+        if ($text.StartsWith('\\?\')) { $text = ConvertTo-DisplayPath $text }
+        if ($text -notmatch '^([A-Za-z]:|\\\\\?\\Volume\{[^\\]+\})\\$') { $text = $text.TrimEnd('\') }
         if ($text) { [pscustomobject]@{ Text = $text; Matcher = (New-Wildcard $text $false) } }
     }
 )
@@ -569,6 +593,9 @@ $saveWarning = $null
 if (-not $NoSave) {
     $baseDir = if ($outText) { $outText } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).ProviderPath }
     try {
+        # \\?\ 付きの指定も受け付ける（5.1 の Join-Path は \\?\ 付きのパスで例外を出すため、外してから扱う）。ドライブだけ（C:）はルートにする
+        $baseDir = ConvertTo-DisplayPath $baseDir
+        if ($baseDir -match '^[A-Za-z]:$') { $baseDir += '\' }
         $baseDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($baseDir)
         # 末尾のピリオドや .. を整えておく（\\?\ 付きで書く backup と、通常の書き方で書く summary が、別の場所に分かれないように）
         try { $baseDir = [IO.Path]::GetFullPath($baseDir) } catch { }
